@@ -1,0 +1,5 @@
+/tools/local/
+/.venv/
+/build/
+__pycache__/
+/ref/*.mp4
