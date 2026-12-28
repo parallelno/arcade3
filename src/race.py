@@ -1,13 +1,20 @@
 """Vector artwork for the skyline, road, dashboard and vehicles."""
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 COLORS = [(73, 182, 0), (0, 0, 0), (0, 73, 85), (36, 36, 85),
-          (219, 36, 0), (36, 73, 255), (146, 182, 255), (146, 219, 170),
+          (219, 36, 0), (36, 73, 255), (146, 182, 255), (255, 182, 170),
           (109, 109, 170), (182, 182, 170), (36, 109, 255), (219, 219, 255),
           (255, 255, 255), (36, 146, 85), (73, 146, 255), (255, 73, 0)]
 SRC = Path(__file__).parent
+ATLAS = SRC.parent / "ref" / "Retro Racing Sprite Sheet Atlas.png"
+# Shared by the stationary start grid and the moving road renderer.
+PAINT = (
+    0, 4, 8, 12, 15, 17, 20, 22, 24, 25, 27, 28, 30, 31, 32, 33,
+    34, 35, 36, 37, 38, 39, 40, 41, 41, 42, 43, 43, 44, 44, 45, 45,
+    46, 46, 47, 47, 48, 48, 49, 49, 50, 50, 51, 51, 52, 52, 53, 53,
+    54, 54, 55, 55, 56, 56, 57, 57, 58, 58, 59, 59, 60, 60, 61, 61)
 FONT = dict(zip("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", (
     "75557", "26227", "71747", "71717", "55711", "74717", "74757", "71122", "75757", "75717",
     "25755", "65656", "74447", "65556", "74647", "74644", "74557", "55755", "72227", "11157",
@@ -78,7 +85,7 @@ def coupe(sheet, angle):
             elif max(r, g, b) - min(r, g, b) < 32 and r > 65:
                 color = 11 if r > 130 else 9
             elif g > r + 12 and g >= b - 8:
-                color = 7 if g >= 131 else 13 if g >= 77 else 2
+                color = 6 if g >= 131 else 13 if g >= 77 else 2
             else:
                 color = 1 if b < 48 else 3 if b < 80 else 8
             im.putpixel((x, y), color)
@@ -129,20 +136,25 @@ def roadside():
     for x, y in [(1, 9), (16, 8), (8, 3)]:
         d.ellipse((x, y, x + 14, 21), 2, 1)
         d.ellipse((x + 1, y + 1, x + 12, y + 9), 13)
-        d.ellipse((x + 3, y + 1, x + 7, y + 4), 7)
+        d.ellipse((x + 3, y + 1, x + 7, y + 4), 0)
     return sign, stone, fence, bush
 
 
-def burst(frame):
-    im = Image.new("L", (32, 22), 16)
-    d = ImageDraw.Draw(im)
-    for dx, dy in [(-8, -3), (7, -4), (0, 2), (1, -6), (-5, 4), (8, 3)]:
-        x, y = 15 + dx * (frame + 1) // 2, 12 + dy * (frame + 1) // 2
-        rings = (3, 4, 15, 12) if frame < 3 else (3, 9, 11)
-        for r, color in enumerate(rings):
-            radius = len(rings) - r + (2 if frame == 1 else 0)
-            d.ellipse((x - radius, y - radius, x + radius, y + radius), color)
-    return im
+def explosions():
+    with Image.open(SRC.parent / "ref" / "Retro Pixel Explosion Animation Sheet.png") as sheet:
+        # Sample alternate poses, keeping the flash and smoke on the same pivot.
+        for x, y in ((0, 16), (740, 0), (0, 506), (768, 506)):
+            source = sheet.crop((x, y, x + 384, y + 448)).resize((24, 22), Image.Resampling.LANCZOS)
+            frame = Image.new("L", (32, 22), 16)
+            for i, (r, g, b, a) in enumerate(source.get_flattened_data()):
+                if a < 80:
+                    continue
+                if r > b + 65:
+                    color = 12 if g >= 205 else 7 if g >= 155 else 15 if g >= 85 else 4
+                else:
+                    color = 12 if g >= 200 else 8 if r >= 94 else 3 if r >= 54 else 1
+                frame.putpixel((4 + i % 24, i // 24), color)
+            yield frame
 
 
 def dust(frame):
@@ -158,6 +170,65 @@ def dust(frame):
     return im
 
 
+def cutout(sheet, box, size):
+    source = sheet.crop(box).resize(size, Image.Resampling.LANCZOS)
+    palette = Image.new("P", (1, 1))
+    palette.putpalette(bytes(c for rgb in COLORS for c in rgb))
+    indexed = source.convert("RGB").quantize(palette=palette, dither=Image.Dither.NONE)
+    result = Image.frombytes("L", size, indexed.tobytes())
+    result.paste(16, (0, 0, *size), source.getchannel("A").point(lambda a: 255 if a < 108 else 0))
+    return result
+
+
+def gates(field):
+    # Both panels are 64 rows tall so the same stack copier can present them.
+    starter = field.crop((72, 96, 120, 160))
+    rows = list(road_rows())
+    for z in range(34):
+        starter.paste(rows[8 * z + ((PAINT[z] & 8) >> 1)], (-200, 30 + z))
+    gate = field.crop((72, 62, 184, 126))
+    signs = [gate]
+    with Image.open(ATLAS) as atlas:
+        for box, size in [((1055, 248, 1430, 380), (112, 42)),
+                          ((1130, 410, 1342, 500), (88, 38)),
+                          ((778, 24, 1238, 199), (112, 46))]:
+            frame = gate.copy()
+            sign = cutout(atlas, box, size)
+            frame.paste(sign, ((112 - size[0]) // 2, 64 - size[1]),
+                        sign.point(lambda p: 0 if p == 16 else 255))
+            signs.append(frame)
+        finish = signs.pop()
+        for color in (4, 0):
+            frame = finish.copy()
+            d = ImageDraw.Draw(frame)
+            d.rectangle((33, 39, 78, 47), 1)
+            for x in range(35, 77, 10):
+                d.ellipse((x, 40, x + 6, 46), color)
+                d.point((x + 2, 41), 12)
+            signs.append(frame)
+    frames = [starter.copy()]
+    starter.paste(signs[1].crop((0, 34, 48, 64)), (0, 0))
+    with Image.open(SRC.parent / "ref" / "Retro Racing Flag Girl Sprite Sheet.png") as sheet:
+        for x, y in [(190, 0), (559, 0), (942, 0), (1323, 0),
+                     (557, 454), (927, 454), (1322, 454)]:
+            frame = starter.copy()
+            girl = cutout(sheet, (x - 136, y, x + 224, y + 470), (23, 32))
+            mask = girl.point(lambda p: 0 if p == 16 else 255)
+            frame.paste(1, (13, 32, 36, 64), mask.filter(ImageFilter.MaxFilter(3)))
+            frame.paste(girl, (13, 32), mask)
+            frames.append(frame)
+    return frames + signs
+
+
+def street():
+    with Image.open(ATLAS) as atlas:
+        for box, width in [((1102, 578, 1372, 712), 32), ((893, 808, 954, 902), 14),
+                           ((303, 805, 487, 911), 32), ((1421, 553, 1493, 719), 10)]:
+            prop = Image.new("L", (32, 22), 16)
+            prop.paste(cutout(atlas, box, (width, 22)), ((32 - width) // 2, 0))
+            yield prop
+
+
 def artwork():
     with Image.open(SRC.parent / "ref" / "Pixel Art Sports Car Turning Sprite Sheet.png") as sheet:
         straight, left, sharp = [coupe(sheet, angle) for angle in range(3)]
@@ -169,19 +240,19 @@ def artwork():
             if angle:
                 cars.append(pose.transpose(Image.Transpose.FLIP_LEFT_RIGHT))
     groups = {"CAR": cars}
-    blue = straight.point(lambda p: {2: 5, 13: 14, 7: 11}.get(p, p))
-    red = straight.point(lambda p: {2: 4, 13: 15, 7: 11}.get(p, p))
+    blue = straight.point(lambda p: {2: 5, 13: 14, 6: 11}.get(p, p))
+    red = straight.point(lambda p: {2: 4, 13: 15, 6: 11}.get(p, p))
     drum = Image.new("L", (32, 24), 16)
     d = ImageDraw.Draw(drum)
     d.rectangle((9, 1, 22, 23), 9, 1)
     d.rectangle((11, 2, 13, 22), 8)
     for y in (2, 9, 17):
         d.rectangle((9, y, 22, y + 2), 1)
-    for name, objects in (("TRAFFIC", (blue, red, drum)), ("SCENERY", roadside())):
+    for name, objects in (("TRAFFIC", (blue, red, drum)), ("SCENERY", roadside()), ("STREET", street())):
         groups[name] = [obj.resize((w, h), Image.Resampling.NEAREST)
                         for obj in objects
                         for w, h in [(8, 6), (16, 10), (24, 16), (32, 22)]]
-    groups["BURST"] = [burst(i) for i in range(4)]
+    groups["BURST"] = list(explosions())
     groups["DUST"] = [dust(i) for i in range(4)]
     groups["DIGIT"] = []
     for n in range(10):
@@ -200,7 +271,7 @@ def artwork():
     groups["BAR"][1].paste(4, (0, 0, 8, 10))
     groups["BAR"][2].paste(15, (1, 0, 7, 10))
     groups["NOTICE"] = []
-    for message in ("TIME OUT", "WRECKED", "FINISH"):
+    for message in ("TIME OUT", "WRECKED"):
         im = Image.new("L", (144, 14), 1)
         text(im, 73 - 4 * len(message), 2, message)
         groups["NOTICE"].append(im)

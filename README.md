@@ -1,6 +1,6 @@
 # Skyline Sprint for Vector 06C
 
-A one-stage 8080 highway racer. Beat the 31-second clock, pass traffic and
+A one-stage 8080 highway racer. Beat the 45-second clock, pass traffic and
 avoid the shoulder barrels. The bootable floppy uses two 256 KiB RAM disks
 on ports `$11` and `$10` and AY music. Boot the **FDD** in drive A, not the ROM alone.
 
@@ -23,24 +23,30 @@ and managed Python. No sibling checkout or video is needed to build.
 
 ## Drive
 
-- **Up** starts the clock and accelerates. **Down** brakes.
-- **Left / Right** steer. Hold for nine ticks (about 180 ms) to show a sharper
+- The starter waves a checkered flag on the road under **READY**. **Up** immediately
+  starts the clock and accelerates as the starter clears the road and **GO** lights up.
+  **Down** brakes. The finish lights turn from red to green at the line.
+- **Left / Right** steer only while moving. Hold for nine ticks (about 180 ms) to show a sharper
   turn. Counter the outward drift on bends. Grass slows you.
 - **Space** toggles low/high gear. Launch in low, steer left around the first
   car, then shift near 150 km/h. High gear tops out at 282 km/h.
-- **Tab** uses one of three two-second turbos, up to 340 km/h. Launching
+- Hold **Up** and tap **Tab** for one of three two-second turbos, up to
+  340 km/h. Wait for any boost or collision spin to end before tapping again. Launching
   and boosting kick up dust. Exhaust flames alternate each rendered frame.
 - Each impact halves speed, cancels boost and costs one damage segment.
-  The obstacle bursts and the player fishtails through dust for 24 ticks.
-  Signs, stones, fences and bushes are scenery, not additional hazards.
+  The obstacle explodes in four frames from `ref\Retro Pixel Explosion Animation Sheet.png`
+  while the player fishtails through dust for 24 ticks.
+  Signs, stones, fences, bushes, race billboards, cones, tire stacks and
+  roadside flags are scenery, not additional hazards.
   Passes earn 500 points in addition to the distance score. Empty the
-  distance gauge before time or damage runs out. The result appears above
-  **SPACE TO RESTART**. Press **Space** to race again.
+  distance gauge before time or damage runs out. The gantry marks the finish;
+  only **TIME OUT** and **WRECKED** need a title above **SPACE TO RESTART**.
+  Press **Space** to race again.
 
 ## Reference and implementation
 
 The local `ref\gameplay01.mp4` runs 66.3 seconds at 30 fps. The opening
-shows steering at rest, then acceleration, a low/high shifter, striped
+shows steering at rest (disabled in the demo), then acceleration, a low/high shifter, striped
 curbs, moving lane dashes, trees, barrels and traffic. At 46 seconds the
 speed reads 282 km/h. The horizon and dashboard begin at approximately
 49% and 74% of the image; the demo places them at rows 126 and 190 of 256.
@@ -54,7 +60,7 @@ The grass and asphalt are solid colors. The AY loop is generated locally.
 This is a single sprint, not a frame-for-frame conversion. The skyline
 is static, with one approaching obstacle at a time and simplified impacts.
 Keyboard sampling and simulation use the nominal 50 Hz interrupt clock;
-the renderer runs independently, averaging 15.11 fps on the v6emul drive below.
+the renderer runs independently, averaging 14.73 fps on the v6emul drive below.
 
 Lane dashes and striped curbs advance together using fractional travel,
 at four paint steps per distance unit. Each step moves the foreground two
@@ -84,7 +90,11 @@ when old or new traffic intersects the player band, both use the buffer.
 `src\race.py` defines the artwork and `src\assets.py` emits planar graphics,
 compiled four-plane sprites and compressed AY streams. The second RAM disk
 on port `$10` stores 15 player poses in `CARS.BIN` (bank 0) and traffic,
-scenery, explosions and dust in `SCENE.BIN` (bank 1). The renderer copies
+scenery, explosions and dust in `SCENE.BIN` (bank 1). `STREET.BIN` (bank 2)
+holds four sizes of each new prop from `ref\Retro Racing Sprite Sheet Atlas.png`.
+`GATES.BIN` (bank 3) holds precomposited skyline panels for the atlas signs
+and seven poses from `ref\Retro Racing Flag Girl Sprite Sheet.png`.
+The renderer streams panels straight to VRAM and copies moving actors'
 position-independent drawing routines into main RAM only on pose changes,
 before checking the beam. Separate flame slots avoid alternating cache misses.
 The IRQ unmaps the sprite disk after stack repair and restores it after audio.
@@ -111,10 +121,11 @@ counted separately from the interrupted work. Loading is excluded.
 | Same cadence, twice the foreground displacement | 15.525 | 193,239 |
 | Updated skyline and sheet-based cars | 15.61 | 192,205 |
 | Second sprite disk, animated effects and roadside scenery | 15.11 | 198,577 |
+| Animated starter, finish lights and extra street props | 14.73 | 203,640 |
 
 Increasing stripe cadence changes more cached rows per render; stretching
 the pattern instead has little effect on cost. The default build completed
-362 renders in 1,200 refreshes, with 78 direct player draws and 29 direct
+353 renders in 1,200 refreshes, with 57 direct player draws and 27 direct
 traffic draws. These are emulator measurements,
 not hardware timing guarantees. The test compares 240 consecutive road
 scanouts with both cars stationary and checks that both direct paths ran.

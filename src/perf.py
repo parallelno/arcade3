@@ -16,7 +16,9 @@ def profile(symbols, run, key, value):
                     s["second_pixels"] <= pc < s["row_done"]):
                 return "Road pixel writes"
             return "Road geometry and setup"
-        if s["blit_pair"] <= pc < s["cache_player"]:
+        if s["draw_gate"] <= pc < s["cache_player"]:
+            return "Race signals"
+        if s["blit_pair"] <= pc < s["draw_gate"]:
             width = value("columns")
             if width in (6, 32):
                 return "Buffered road to VRAM"

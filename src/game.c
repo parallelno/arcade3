@@ -7,6 +7,7 @@ volatile u8 input_history[256];
 extern void project_road(void), road(void), blit_pair(u16), draw_screen(u16);
 extern void cache_player(u16), cache_traffic(u16), cache_dust(u16), cache_prop(u16);
 extern void draw_player(void), draw_traffic(u16);
+extern void draw_gate(u16);
 extern void prepare_player(void), clear_distant(void);
 extern void bump_sound(void), coin_sound(void), kick_sound(void), hurt_sound(void);
 enum { RIGHT = 1, LEFT = 2, GAS = 4, BRAKE = 8, TURBO = 16, SHIFT = 32 };
@@ -18,6 +19,7 @@ u8 direct_traffic;
 u8 speed, position, gear, boost, turbos, damage, seconds, result, passes;
 u16 distance, score;
 u8 starting;
+u8 flag_frame, gate_frame, launch_ticks;
 static u8 held, ticks, fraction, steering, drift, turn_ticks, impact_col;
 u8 dust_ticks, spin, pose, traffic_pose, hit;
 static const u8 effect_frame[] = {0, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2,
@@ -28,13 +30,6 @@ static const signed char turns[] = {0, 1, 2, 1, 0, -1, -2, -1, 0, 0,
                                     1, 2, 2, 1, 0, -1, -2, -2, -1, 0};
 static const signed char lanes[] = {0, -1, 1, -2, 0, 1, -1, 2, 1, 0,
                                     -1, 2, 1, 0, -2, -1, 1, 0, -1, 1};
-// Half-density perspective coordinates: each paint step moves two foreground rows.
-const u8 paint[] = {
-    0, 4, 8, 12, 15, 17, 20, 22, 24, 25, 27, 28, 30, 31, 32, 33,
-    34, 35, 36, 37, 38, 39, 40, 41, 41, 42, 43, 43, 44, 44, 45, 45,
-    46, 46, 47, 47, 48, 48, 49, 49, 50, 50, 51, 51, 52, 52, 53, 53,
-    54, 54, 55, 55, 56, 56, 57, 57, 58, 58, 59, 59, 60, 60, 61, 61
-};
 
 static void hud(u8 slot, u8 pose, u8 col, u8 y) {
     if (displayed[slot] == pose) return;
@@ -144,17 +139,46 @@ static u16 object_address(short x, u8 depth) {
 
 // Use the same projected height and buffered rows as the approaching car.
 static void roadside(u8 depth) {
+    static const u8 props[] = {SCENERY, STREET, SCENERY + 4, STREET + 4,
+                               SCENERY + 8, STREET + 8, SCENERY + 12, STREET + 12};
     u8 index = section();
-    if ((index & 3) != 1 || depth < 6 || depth > 23) return;
+    if (!(index & 1)) return;
     u8 z = depth_z[depth];
     u8 size = depth_size[depth];
     short offset = 22 + z * 2 + (size << 2) + (z >> 2);
     short x = centers[z];
-    if (index & 4) x -= offset;
+    if ((index & 4) || index == 11) x -= offset;
     else x += offset;
     if (x < 16 || x >= 232) return;
     prop = object_address(x, depth);
-    cache_prop(SCENERY + (index & 12) + size);
+    cache_prop(props[(index >> 1) & 7] + size);
+}
+
+static u8 flag_pose(void) {
+    static const u8 wave[] = {1, 2, 3, 4, 4, 3, 5, 6, 7, 7, 6, 5, 3, 4, 3, 2};
+    if (starting) return wave[(render_id >> 2) & 15];
+    return 0;
+}
+
+static u8 gate_pose(void) {
+    if (starting) return 9;
+    if (launch_ticks) return 10;
+    if (result == FINISH) return 12;
+    if (section() == 19) return 11;
+    return 8;
+}
+
+static void race_signals(void) {
+    u8 gate = gate_pose();
+    if (gate != gate_frame) {
+        gate_frame = gate;
+        draw_gate(gate);
+    }
+    u8 flag = flag_pose();
+    if (flag != flag_frame) {
+        flag_frame = flag;
+        draw_gate(flag);
+    }
 }
 
 static void view(void) {
@@ -185,13 +209,18 @@ static void view(void) {
         traffic = object_address(x, depth);
         traffic_first = band_first[depth];
         traffic_end = band_end[depth];
-        roadside(depth);
+        if (depth >= 6 && depth <= 23) roadside(depth);
     } else {
         traffic_first = traffic_end = 0;
     }
     overlap = needs_buffer();
     animate();
     if (traffic) cache_traffic(traffic_pose);
+    // Restore the stationary grid before the first moving road pass.
+    if (!starting && flag_frame) {
+        draw_gate(0);
+        flag_frame = 0;
+    }
     road();
     if (direct_traffic) clear_distant();
     if (traffic && (!overlap || direct_traffic)) draw_traffic(traffic - 0x4000);
@@ -233,6 +262,7 @@ static void view(void) {
     }
     last_traffic = traffic;
     last_prop = prop;
+    race_signals();
     dashboard();
     ++render_id;
 }
@@ -272,6 +302,7 @@ static void update(u8 clock) {
         bump_sound();
     }
     u8 direction = keys & LEFT ? 1 : keys & RIGHT ? 2 : 0;
+    if (!speed) direction = 0;
     if (direction != steering) turn_ticks = 0;
     steering = direction;
     if (steering) {
@@ -279,7 +310,11 @@ static void update(u8 clock) {
         move(steering == 2);
         move(steering == 2);
     }
-    if (keys & GAS) starting = 0;
+    if (launch_ticks) --launch_ticks;
+    if (starting && (keys & GAS)) {
+        starting = 0;
+        launch_ticks = 32;
+    }
     if (starting) return;
     if (++ticks == 50) {
         ticks = 0;
@@ -326,14 +361,15 @@ static void update(u8 clock) {
 void play(void) {
     for (;;) {
         ready = speed = gear = boost = result = passes = 0;
-        spin = dust_ticks = hit = turn_ticks = 0;
+        spin = dust_ticks = hit = turn_ticks = launch_ticks = 0;
         steering = fraction = ticks = phase = distance = score = 0;
         position = 128;
         drift = 90;
-        seconds = 31;
+        seconds = 45;
         turbos = 3;
         damage = 8;
         starting = 1;
+        flag_frame = gate_frame = 255;
         held = v6_action_code;
         for (u8 i = 0; i < 32; ++i) displayed[i] = 255;
         view();
@@ -356,8 +392,10 @@ void play(void) {
             }
             view();
         }
-        sprite_index = NOTICE + result - 1;
-        draw_screen(0x8770);
+        if (result != FINISH) {
+            sprite_index = NOTICE + result - 1;
+            draw_screen(0x8770);
+        }
         sprite_index = RESTART;
         draw_screen(0x8762);
         while (v6_action_code & SHIFT) {}

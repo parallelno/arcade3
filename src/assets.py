@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from PIL import Image
-from race import COLORS, artwork, road_rows
+from race import COLORS, PAINT, artwork, gates, road_rows
 
 OUT = Path("build")
 
@@ -122,16 +122,29 @@ def graphics():
     save("ROAD", road[:32768])
     save("MID", road[32768:49152])
     save("NEAR", road[49152:])
-    header, images, actors = [], [], []
-    for name, frames in groups.items():
-        target = actors if name in ("CAR", "TRAFFIC", "SCENERY", "BURST", "DUST") else images
-        header.append(f"#define {name} {len(target)}")
-        target.extend(frames)
-    code = bake_sprites(images)
+    header, images = ["const u8 paint[] = {" + ", ".join(map(str, PAINT)) + "};"], []
+    actor_count = 0
+    code = ["actor_table:"]
+    for bank, name, keys in [(0, "CARS", ("CAR",)),
+                             (1, "SCENE", ("TRAFFIC", "SCENERY", "BURST", "DUST")),
+                             (2, "STREET", ("STREET",))]:
+        frames = []
+        for key in keys:
+            header.append(f"#define {key} {actor_count}")
+            frames.extend(groups[key])
+            actor_count += len(groups[key])
+        code.extend(sprite_bank(name, frames, bank))
+    code.append("gate_table:")
+    panels = bytearray()
+    for frame in gates(field):
+        code.append(f"    .word {32768 + len(panels)}")
+        panels.extend(planes(frame))
+    save("GATES", panels)
+    for name in ("DIGIT", "GEAR", "BAR", "NOTICE", "RESTART"):
+        header.append(f"#define {name} {len(images)}")
+        images.extend(groups[name])
+    code.extend(bake_sprites(images))
     code.append(f"FLAME_ALT = {len(groups['CAR']) // 3 * 2}")
-    code.append("actor_table:")
-    code.extend(sprite_bank("CARS", groups["CAR"], 0))
-    code.extend(sprite_bank("SCENE", actors[len(groups["CAR"]):], 1))
     palette = [round(r / 255 * 7) | round(g / 255 * 7) << 3 | round(b / 255 * 3) << 6
                for r, g, b in COLORS]
     code.append("game_palette: .byte " + ", ".join(map(str, palette)))

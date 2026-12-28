@@ -5,6 +5,7 @@
 .global bump_sound, coin_sound, kick_sound, hurt_sound
 .global prepare_player, beam_time, direct_count, player_window, clear_player
 .global clear_distant, traffic_count
+.global draw_gate
 .include "common/v6_consts.asm"
 .include "common/v6_macros.asm"
 .include "os/v6_fdd_macros.asm"
@@ -17,6 +18,8 @@ NEAR_LEN .filesize "build/NEAR.BIN"
 MUSIC_LEN .filesize "build/MUSIC.BIN"
 CARS_LEN .filesize "build/CARS.BIN"
 SCENE_LEN .filesize "build/SCENE.BIN"
+STREET_LEN .filesize "build/STREET.BIN"
+GATES_LEN .filesize "build/GATES.BIN"
 WORK = RAM_DISK_M_BACKBUFF | RAM_DISK_M_8F
 .if MUSIC_LEN + 0x8ee0 > 0xa000 || ROAD_LEN != 0x8000 || MID_LEN != 0x4000 || NEAR_LEN != 0x4000
     .error "asset exceeds RAM-disk window"
@@ -40,6 +43,18 @@ main:
             jc disk_error
             lxi h, 0x8000 + SCENE_LEN
             mvi a, RAM_DISK_S1
+            call install_bank
+            lxi h, street_file
+            call fdd_load
+            jc disk_error
+            lxi h, 0x8000 + STREET_LEN
+            mvi a, RAM_DISK_S2
+            call install_bank
+            lxi h, gates_file
+            call fdd_load
+            jc disk_error
+            lxi h, 0x8000 + GATES_LEN
+            mvi a, RAM_DISK_S3
             call install_bank
             call loading_bar
             mvi a, PALETTE_UPD_REQ_YES
@@ -659,6 +674,15 @@ window_mode:
             jmp window_row
 
 blit_pair:
+            ; Keep low-plane actor copies below the live skyline panels.
+            mov a, h
+            cpi 0xc0
+            jc blit_ready
+            mov a, l
+            cpi 109
+            jc blit_ready
+            mvi l, 108
+blit_ready:
             mvi a, RAM_DISK_S_BACKBUFF
 copy_rect:
             xchg
@@ -730,6 +754,64 @@ plane_step:
             jnz copy_plane
             jmp finish_blit
 
+; Four planes of precomposited, 64-row columns. Only update changed panels.
+draw_gate:
+            mov a, l
+            cpi 8
+            lxi d, 0x8960
+            mvi b, 6
+            jc gate_rect
+            lxi d, 0x8982
+            mvi b, 14
+gate_rect:
+            mov a, b
+            sta gate_width + 1
+            mvi a, 32
+            sub b
+            sta gate_stride + 1
+            dad h
+            lxi b, gate_table
+            dad b
+            mov c, m
+            inx h
+            mov b, m
+            lxi h, 0
+            dad sp
+            shld cache_sp + 1
+            mov h, b
+            mov l, c
+            di
+            mvi a, RAM_DISK_S3
+            sta sprite_bank
+            out RAM_DISK0_PORT
+            sphl
+            xchg
+            mvi d, 4
+gate_width:
+            mvi e, 0
+            ei
+gate_column:
+            .loop 32
+                pop b
+                mov m, c
+                inr l
+                mov m, b
+                inr l
+            .endloop
+            mov a, l
+            sui 64
+            mov l, a
+            inr h
+            dcr e
+            jnz gate_column
+            mov a, h
+gate_stride:
+            adi 0
+            mov h, a
+            dcr d
+            jnz gate_width
+            jmp cache_done
+
 ; The second flame phase has its own slot to avoid reloading while boosting.
 cache_player:
             mov a, l
@@ -797,6 +879,7 @@ cache_block:
             .endloop
             dcr a
             jnz cache_block
+cache_done:
             di
 cache_sp:
             lxi sp, 0
@@ -897,8 +980,12 @@ mid_name:    .text "MID     BIN"
 near_name:   .text "NEAR    BIN"
 cars_name:   .text "CARS    BIN"
 scene_name:  .text "SCENE   BIN"
+street_name: .text "STREET  BIN"
+gates_name:  .text "GATES   BIN"
 cars_file:   FDD_LOAD_PARAMS(cars_name, 0, 0x8000, CARS_LEN)
 scene_file:  FDD_LOAD_PARAMS(scene_name, 0, 0x8000, SCENE_LEN)
+street_file: FDD_LOAD_PARAMS(street_name, 0, 0x8000, STREET_LEN)
+gates_file:  FDD_LOAD_PARAMS(gates_name, 0, 0x8000, GATES_LEN)
 files:
             FDD_LOAD_PARAMS(music_name, RAM_DISK_S2, _gc_song_data, MUSIC_LEN)
 field_file:
