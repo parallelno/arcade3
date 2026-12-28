@@ -10,7 +10,7 @@ from pathlib import Path
 import msgpack
 from PIL import Image
 from assets import planes
-from race import artwork, road_rows
+from race import artwork, road_rows, text
 
 BUILD = Path("build")
 TOOLS = Path("tools/local")
@@ -91,7 +91,10 @@ def check(sock, stream):
             image.paste(sprite, (x, 256 - bottom - sprite.height),
                         sprite.point(lambda p: 0 if p == 16 else 255))
 
-        if 0 < depth < 30:
+        spin = value("spin")
+        if spin:
+            place(groups["BURST"][(24 - spin) // 6], (value("impact_col") - 192) * 8, 90)
+        elif not value("hit") and 0 < depth < 30:
             lane = lanes[section]
             z = depth if depth < 16 else 3 * depth - 32
             side = 17 + 2 * z if abs(lane) == 2 else 8 + z + z // 4
@@ -99,12 +102,30 @@ def check(sock, stream):
             if 16 <= x < 232:
                 size = sum(z >= limit for limit in (10, 24, 40))
                 kind = 8 if abs(lane) == 2 else 4 * (section % 2)
+                assert value("traffic_pose") == len(groups["CAR"]) + kind + size, state()
                 place(groups["TRAFFIC"][kind + size], (x - 4 * size) & ~7, 124 - z)
-        pose = value("steering") + (3 if value("boost") or value("flash") else 0)
+                if section % 4 == 1 and 6 <= depth <= 23:
+                    offset = 22 + 2 * z + 4 * size + z // 4
+                    shoulder = centers[z] + (-offset if section & 4 else offset)
+                    if 16 <= shoulder < 232:
+                        obj = groups["SCENERY"][(section & 12) + size]
+                        place(obj, (shoulder - 4 * size) & ~7, 124 - z)
+                        scenery_seen.add(section & 12)
+        pose = value("steering") + (2 if value("turn_ticks") >= 9 else 0)
+        if spin:
+            pose = (1, 2, 4, 2, 1, 3)[(spin - 1) // 4]
+        elif value("boost"):
+            pose += 10 if value("render_id") & 1 else 5
+        assert value("pose") == pose, (state(), pose, value("pose"), spin,
+                                        value("steering"), value("turn_ticks"))
         place(groups["CAR"][pose], 112, 72)
+        if value("dust_ticks"):
+            place(groups["DUST"][(24 - value("dust_ticks")) // 6], 112, 72)
         if message:
-            for i in range(3):
-                place(groups["NOTICE"][3 * (value("result") - 1) + i], 64 + 40 * i, 68)
+            title = ("TIME OUT", "WRECKED", "FINISH")[value("result") - 1]
+            image.paste(1, (56, 130, 200, 158))
+            text(image, 129 - 4 * len(title), 132, title)
+            text(image, 65, 146, "SPACE TO RESTART")
         for col, y, digits in [(14, 40, f"{2 * value('speed'):03}"),
                                (14, 8, f"{value('seconds'):02}"), (2, 8, f"{value('score'):05}"),
                                (5, 40, str(value("turbos")))]:
@@ -119,7 +140,8 @@ def check(sock, stream):
         actual = memory(0x8000, 32768)
         if actual != expected:
             addr = next(i for i in range(len(actual)) if actual[i] != expected[i])
-            raise AssertionError((state(), hex(0x8000 + addr), actual[addr], expected[addr]))
+            raise AssertionError((state(), hex(0x8000 + addr), actual[addr], expected[addr],
+                                  pose, spin, value("dust_ticks"), value("buffered")))
 
     def check_render():
         start = value("render_id")
@@ -135,6 +157,10 @@ def check(sock, stream):
         advance = 0
         for _ in range(refreshes):
             run(1)
+            if value("dust_ticks") and value("damage") == 8:
+                events.add("dust")
+            if value("spin"):
+                impacts.add((value("traffic_pose"), value("pose")))
             current = value("phase")
             step = (current - phase) % 256
             assert step < 8, ("ambiguous or reversed stripe motion", step, state())
@@ -158,7 +184,8 @@ def check(sock, stream):
     run(10)
     capture("start")
     def verify_templates():
-        for address, name in ((0x58000, "ROAD"), (0x7C000, "MID"), (0x8C000, "NEAR")):
+        for address, name in ((0x18000, "CARS"), (0x28000, "SCENE"), (0x58000, "ROAD"),
+                              (0x7C000, "MID"), (0x8C000, "NEAR")):
             data = (BUILD / (name + ".BIN")).read_bytes()
             assert memory(address, len(data)) == data, name
 
@@ -180,6 +207,7 @@ def check(sock, stream):
     check_render()
     start = value("render_id")
     clock = value("game_updates_required")
+    events, impacts, scenery_seen = set(), set(), set()
     key(UP, True)
     advance = track_stripes(200)
     capture("launch")
@@ -187,6 +215,10 @@ def check(sock, stream):
     interrupts = (value("game_updates_required") - clock) % 256
     assert interrupts >= 190, interrupts
     assert value("damage") == 7 and value("distance") >= 27
+    assert "dust" in events
+    burst = len(groups["CAR"]) + len(groups["TRAFFIC"]) + len(groups["SCENERY"])
+    assert len({frame for frame, _ in impacts if burst <= frame < burst + 4}) >= 3, impacts
+    assert {3, 4} <= {pose for _, pose in impacts}, impacts
     assert abs(advance - 4 * value("distance")) <= 8, (advance, state())
     key(SPACE, True)
     run(15)
@@ -196,6 +228,7 @@ def check(sock, stream):
     run(20)
     key(TAB, False)
     assert value("turbos") == 2
+    assert value("boost") and value("dust_ticks")
     key(RIGHT, True)
     run(36)
     key(RIGHT, False)
@@ -234,7 +267,8 @@ def check(sock, stream):
         target = targets[value("distance") // 32]
         key(RIGHT, pos < target - 15)
         key(LEFT, pos > target + 15)
-        if step % 5 == 2 and value("distance") < 600:
+        distance = value("distance")
+        if (step % 5 == 2 or distance // 32 % 4 == 1) and distance < 600:
             check_render()
         else:
             run(10)
@@ -242,6 +276,7 @@ def check(sock, stream):
             break
     run(25)
     capture("finish")
+    assert scenery_seen == {0, 4, 8, 12}, scenery_seen
     assert value("result") == 3 and value("distance") == 640, state()
     assert value("score") == 12800 + 500 * value("passes")
     assert value("passes") + 8 - value("damage") == 20
@@ -281,6 +316,22 @@ def check(sock, stream):
     assert max(phases) <= 234 and any(60 <= t < 232 for t in phases), phases
     assert value("direct_count") != player_start, "player never drawn directly"
     assert value("traffic_count") != traffic_start, "traffic never drawn directly"
+
+    for direction, sharp in ((LEFT, 3), (RIGHT, 4)):
+        key(direction, True)
+        run(14)
+        check_render()
+        assert value("pose") == sharp, state()
+        key(direction, False)
+    key(TAB, True)
+    run(1)
+    key(TAB, False)
+    flame_poses = set()
+    for _ in range(45):
+        run(1)
+        flame_poses.add(value("pose"))
+    assert {5, 10} <= flame_poses, flame_poses
+    verify_templates()
 
 
 with socket.socket() as reservation:

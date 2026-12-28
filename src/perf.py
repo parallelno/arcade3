@@ -16,19 +16,25 @@ def profile(symbols, run, key, value):
                     s["second_pixels"] <= pc < s["row_done"]):
                 return "Road pixel writes"
             return "Road geometry and setup"
-        if s["blit_pair"] <= pc < s["draw_actor"]:
+        if s["blit_pair"] <= pc < s["cache_player"]:
             width = value("columns")
             if width in (6, 32):
                 return "Buffered road to VRAM"
             if width in (4, 5):
                 return "Sprite regions to VRAM"
             return "Dashboard"
-        if s["draw_actor"] <= pc < s["finish_blit"]:
-            pose = value("sprite_index")
-            if pose < 6:
-                return "Player sprite"
-            if pose < 18:
-                return "Traffic sprites"
+        if s["cache_player"] <= pc < s["draw_traffic"]:
+            return "Actor cache fills"
+        if (s["draw_traffic"] <= pc < s["draw_player"] or
+                s["prop_cache"] <= pc < s["prop_cache"] + 2048 or
+                s["traffic_cache"] <= pc < s["traffic_cache"] + 2048):
+            return "Traffic sprites"
+        if (s["draw_player"] <= pc < s["draw_screen"] or
+                s["player_cache"] <= pc < s["player_cache"] + 2048 or
+                s["flame_cache"] <= pc < s["flame_cache"] + 2048 or
+                s["dust_cache"] <= pc < s["dust_cache"] + 768):
+            return "Player and dust"
+        if s["draw_screen"] <= pc < s["finish_blit"]:
             return "Dashboard"
         if s["hud"] <= pc < s["view"]:
             return "Dashboard"

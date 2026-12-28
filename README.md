@@ -1,8 +1,8 @@
 # Skyline Sprint for Vector 06C
 
 A one-stage 8080 highway racer. Beat the 31-second clock, pass traffic and
-avoid the shoulder barrels. The bootable floppy uses one 256 KiB RAM disk
-on port `$11` and AY music. Boot the **FDD** in drive A, not the ROM alone.
+avoid the shoulder barrels. The bootable floppy uses two 256 KiB RAM disks
+on ports `$11` and `$10` and AY music. Boot the **FDD** in drive A, not the ROM alone.
 
 ## Windows x64
 
@@ -24,13 +24,18 @@ and managed Python. No sibling checkout or video is needed to build.
 ## Drive
 
 - **Up** starts the clock and accelerates. **Down** brakes.
-- **Left / Right** steer. Counter the outward drift on bends. Grass slows you.
+- **Left / Right** steer. Hold for nine ticks (about 180 ms) to show a sharper
+  turn. Counter the outward drift on bends. Grass slows you.
 - **Space** toggles low/high gear. Launch in low, steer left around the first
   car, then shift near 150 km/h. High gear tops out at 282 km/h.
-- **Tab** uses one of three two-second turbos, up to 340 km/h.
+- **Tab** uses one of three two-second turbos, up to 340 km/h. Launching
+  and boosting kick up dust. Exhaust flames alternate each rendered frame.
 - Each impact halves speed, cancels boost and costs one damage segment.
+  The obstacle bursts and the player fishtails through dust for 24 ticks.
+  Signs, stones, fences and bushes are scenery, not additional hazards.
   Passes earn 500 points in addition to the distance score. Empty the
-  distance gauge before time or damage runs out. **Space** restarts.
+  distance gauge before time or damage runs out. The result appears above
+  **SPACE TO RESTART**. Press **Space** to race again.
 
 ## Reference and implementation
 
@@ -43,13 +48,13 @@ The car stays near the bottom center while the road moves beneath it.
 
 The build uses `src\skyline.png`, a 16-color crop of the supplied city
 reference, and `ref\Pixel Art Sports Car Turning Sprite Sheet.png`.
-The straight and left poses are filtered to sprite size; the right turn
-mirrors the left. Traffic uses two recolored versions of the straight pose.
+The straight, 22.5-degree and 45-degree poses are filtered to sprite size;
+right turns mirror left turns. Traffic uses two recolored straight poses.
 The grass and asphalt are solid colors. The AY loop is generated locally.
 This is a single sprint, not a frame-for-frame conversion. The skyline
 is static, with one approaching obstacle at a time and simplified impacts.
 Keyboard sampling and simulation use the nominal 50 Hz interrupt clock;
-the renderer runs independently, averaging 15.61 fps on the v6emul drive below.
+the renderer runs independently, averaging 15.11 fps on the v6emul drive below.
 
 Lane dashes and striped curbs advance together using fractional travel,
 at four paint steps per distance unit. Each step moves the foreground two
@@ -61,7 +66,7 @@ This affects only the paint, not traffic, scoring or the race clock.
 `src\game.c` runs the race. `src\main.asm` loads the floppy and integrates
 the road centerline when steering position or curvature changes.
 Each scanline selects one of four two-pixel offsets
-and two paint phases. RAM-disk bank 0 holds distant rows, bank 1 is the
+and two paint phases. On port `$11`, bank 0 holds distant rows, bank 1 is the
 backbuffer, and banks 2 and 3 hold closer rows. Bank 2 also holds music.
 The 8080 stack streams pairs of road bytes to VRAM. The renderer caches
 all 64 source addresses, invalidates traffic rows and defers the six-byte-wide
@@ -77,9 +82,13 @@ composites in bank 1 and copies the result. Nearby traffic stays buffered;
 when old or new traffic intersects the player band, both use the buffer.
 
 `src\race.py` defines the artwork and `src\assets.py` emits planar graphics,
-compiled four-plane sprites and compressed AY streams. Vehicle and dashboard
-columns use immediate writes, registers for solid bytes and shared code for
-identical column endings. Unchanged dashboard values skip formatting and drawing.
+compiled four-plane sprites and compressed AY streams. The second RAM disk
+on port `$10` stores 15 player poses in `CARS.BIN` (bank 0) and traffic,
+scenery, explosions and dust in `SCENE.BIN` (bank 1). The renderer copies
+position-independent drawing routines into main RAM only on pose changes,
+before checking the beam. Separate flame slots avoid alternating cache misses.
+The IRQ unmaps the sprite disk after stack repair and restores it after audio.
+Dashboard columns share identical endings; unchanged values skip formatting.
 `src\test.py` drives the booted disk with keyboard input, checks projected
 centers, framebuffer pixels, parked-car stability, road templates and AY data,
 and saves screenshots in `build`.
@@ -101,10 +110,11 @@ counted separately from the interrupted work. Loading is excluded.
 | PIT scheduling with faster stripes | 15.48 | 193,760 |
 | Same cadence, twice the foreground displacement | 15.525 | 193,239 |
 | Updated skyline and sheet-based cars | 15.61 | 192,205 |
+| Second sprite disk, animated effects and roadside scenery | 15.11 | 198,577 |
 
 Increasing stripe cadence changes more cached rows per render; stretching
 the pattern instead has little effect on cost. The default build completed
-374 renders in 1,200 refreshes, with 69 direct player draws and 25 direct
+362 renders in 1,200 refreshes, with 78 direct player draws and 29 direct
 traffic draws. These are emulator measurements,
 not hardware timing guarantees. The test compares 240 consecutive road
 scanouts with both cars stationary and checks that both direct paths ran.

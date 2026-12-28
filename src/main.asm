@@ -1,4 +1,6 @@
-.global main, project_road, road, blit_pair, draw_actor, draw_screen
+.global main, project_road, road, blit_pair, draw_screen
+.global sprite_bank, cache_player, cache_traffic, cache_dust, draw_player, draw_traffic
+.global player_cache, flame_cache, traffic_cache, dust_cache, prop_cache, cache_prop
 .global road_pixels, first_done, second_pixels, row_done, finish_blit, clear_planes
 .global bump_sound, coin_sound, kick_sound, hurt_sound
 .global prepare_player, beam_time, direct_count, player_window, clear_player
@@ -13,6 +15,8 @@ ROAD_LEN .filesize "build/ROAD.BIN"
 MID_LEN .filesize "build/MID.BIN"
 NEAR_LEN .filesize "build/NEAR.BIN"
 MUSIC_LEN .filesize "build/MUSIC.BIN"
+CARS_LEN .filesize "build/CARS.BIN"
+SCENE_LEN .filesize "build/SCENE.BIN"
 WORK = RAM_DISK_M_BACKBUFF | RAM_DISK_M_8F
 .if MUSIC_LEN + 0x8ee0 > 0xa000 || ROAD_LEN != 0x8000 || MID_LEN != 0x4000 || NEAR_LEN != 0x4000
     .error "asset exceeds RAM-disk window"
@@ -20,10 +24,26 @@ WORK = RAM_DISK_M_BACKBUFF | RAM_DISK_M_8F
 
 main:
             lxi sp, 0x7e00
-            call loading_bar
+            ; Keep the palette black while the loader stages sprites in VRAM.
             mvi a, PALETTE_UPD_REQ_YES
             sta v6_palette_update_request
             call v6_sfx_player_init
+            ; Before installing the field, VRAM is scratch for the FDD loader.
+            lxi h, cars_file
+            call fdd_load
+            jc disk_error
+            lxi h, 0x8000 + CARS_LEN
+            mvi a, RAM_DISK_S0
+            call install_bank
+            lxi h, scene_file
+            call fdd_load
+            jc disk_error
+            lxi h, 0x8000 + SCENE_LEN
+            mvi a, RAM_DISK_S1
+            call install_bank
+            call loading_bar
+            mvi a, PALETTE_UPD_REQ_YES
+            sta v6_palette_update_request
             lxi h, files
             mvi d, 0x87
             mvi e, 5
@@ -58,6 +78,33 @@ load_resource:
             xra a
             call copy_palette_request_update
             jmp play
+
+; Read ordinary VRAM while PUSH writes the same addresses on RAM disk 0.
+; Only used at boot, before starting music.
+install_bank:
+            di
+            out RAM_DISK0_PORT
+            xchg
+            lxi h, 0
+            dad sp
+            shld install_sp + 1
+            xchg
+            sphl
+install_word:
+            dcx h
+            mov b, m
+            dcx h
+            mov c, m
+            push b
+            mov a, h
+            xri 128
+            ora l
+            jnz install_word
+            out RAM_DISK0_PORT
+install_sp:
+            lxi sp, 0
+            ei
+            ret
 
 ; First controls IRQ only. PIT 2 counts 312 lines of 96 ticks, mode 2.
 sync_timer:
@@ -240,9 +287,15 @@ clear_planes:
             ora a
             cnz clear_player
             lhld last_traffic
+            call clear_object
+            lhld last_prop
+            call clear_object
+            RAM_DISK_OFF()
+            ret
+clear_object:
             mov a, h
             ora a
-            jz clear_done
+            rz
             ; Keep the maximum traffic footprint below the skyline.
             mov a, l
             cpi 109
@@ -250,8 +303,6 @@ clear_planes:
             mvi l, 108
 clear_traffic:
             CLEAR_PAIR(4, 22)
-clear_done:
-            RAM_DISK_OFF()
             ret
 
 ; Integrate the centerline in 10.6 fixed point from horizon to bumper.
@@ -361,6 +412,9 @@ buffer_row:
 start_band:
             cpi 114
             jc buffer_row
+            lda prop + 1
+            ora a
+            jnz buffer_row
             lda ready
             ora a
             jz buffer_row
@@ -676,10 +730,123 @@ plane_step:
             jnz copy_plane
             jmp finish_blit
 
-draw_actor:
+; The second flame phase has its own slot to avoid reloading while boosting.
+cache_player:
+            mov a, l
+            cpi FLAME_ALT
+            lxi h, player_cache
+            jc set_player
+            lxi h, flame_cache
+set_player:
+            shld player_jump + 1
+            jmp cache_pose
+cache_traffic:
+            mov a, l
+            lxi h, traffic_cache
+            jmp cache_pose
+cache_prop:
+            mov a, l
+            lxi h, prop_cache
+            jmp cache_pose
+cache_dust:
+            mov a, l
+            lxi h, dust_cache
+cache_pose:
+            ; The tag immediately before each slot is index + 1 (zero = empty).
+            dcx h
+            inr a
+            cmp m
+            rz
+            mov m, a
+            dcr a
+            inx h
+            shld cache_dest + 1
+            mov l, a
+            mvi h, 0
+            dad h
+            dad h
+            lxi d, actor_table
+            dad d
+            mov e, m
+            inx h
+            mov d, m
+            inx h
+            mov b, m
+            inx h
+            mov a, m
+            mov c, b
+            lxi h, 0
+            dad sp
+            shld cache_sp + 1
+            xchg
+            di
+            sta sprite_bank
+            out RAM_DISK0_PORT
+            sphl
+cache_dest:
+            lxi h, 0
+            mov a, c
+            ei
+cache_block:
+            .loop 16
+                pop b
+                mov m, c
+                inx h
+                mov m, b
+                inx h
+            .endloop
+            dcr a
+            jnz cache_block
+            di
+cache_sp:
+            lxi sp, 0
+            xra a
+            sta sprite_bank
+            out RAM_DISK0_PORT
+            ei
+            ret
+
+draw_traffic:
+            lda direct_traffic
+            ora a
+            jnz traffic_target
             mvi a, WORK
             RAM_DISK_ON_BANK()
-            call draw_screen
+traffic_target:
+            mov d, l
+            lxi b, 255
+            call traffic_cache
+            lhld prop
+            mov a, h
+            ora a
+            jz traffic_done
+            sui 64
+            mov h, a
+            mov d, l
+            call prop_cache
+traffic_done:
+            RAM_DISK_OFF()
+            ret
+
+draw_player:
+            lda buffered
+            ora a
+            jz player_target
+            mvi a, WORK
+            RAM_DISK_ON_BANK()
+player_target:
+            lxi h, 0x8e48
+            mov d, l
+            lxi b, 255
+player_jump:
+            call player_cache
+            lda dust_ticks
+            ora a
+            jz player_done
+            lxi h, 0x8e48
+            mov d, l
+            call dust_cache
+player_done:
             RAM_DISK_OFF()
             ret
 
@@ -728,6 +895,10 @@ field_name:  .text "FIELD   BIN"
 road_name:   .text "ROAD    BIN"
 mid_name:    .text "MID     BIN"
 near_name:   .text "NEAR    BIN"
+cars_name:   .text "CARS    BIN"
+scene_name:  .text "SCENE   BIN"
+cars_file:   FDD_LOAD_PARAMS(cars_name, 0, 0x8000, CARS_LEN)
+scene_file:  FDD_LOAD_PARAMS(scene_name, 0, 0x8000, SCENE_LEN)
 files:
             FDD_LOAD_PARAMS(music_name, RAM_DISK_S2, _gc_song_data, MUSIC_LEN)
 field_file:
@@ -737,6 +908,17 @@ field_file:
             FDD_LOAD_PARAMS(near_name, RAM_DISK_S3, 0xc000, NEAR_LEN)
 
 .pack
+sprite_bank: .storage 1
+            .storage 1
+player_cache: .storage 2048
+            .storage 1
+flame_cache: .storage 2048
+            .storage 1
+traffic_cache: .storage 2048
+            .storage 1
+prop_cache: .storage 2048
+            .storage 1
+dust_cache: .storage 768
 beam_time: .storage 1
 direct_count: .storage 1
 traffic_count: .storage 1

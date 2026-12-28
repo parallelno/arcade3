@@ -4,7 +4,9 @@ typedef unsigned short u16;
 
 extern volatile u8 v6_action_code, game_updates_required;
 volatile u8 input_history[256];
-extern void project_road(void), road(void), blit_pair(u16), draw_actor(u16), draw_screen(u16);
+extern void project_road(void), road(void), blit_pair(u16), draw_screen(u16);
+extern void cache_player(u16), cache_traffic(u16), cache_dust(u16), cache_prop(u16);
+extern void draw_player(void), draw_traffic(u16);
 extern void prepare_player(void), clear_distant(void);
 extern void bump_sound(void), coin_sound(void), kick_sound(void), hurt_sound(void);
 enum { RIGHT = 1, LEFT = 2, GAS = 4, BRAKE = 8, TURBO = 16, SHIFT = 32 };
@@ -16,9 +18,12 @@ u8 direct_traffic;
 u8 speed, position, gear, boost, turbos, damage, seconds, result, passes;
 u16 distance, score;
 u8 starting;
-static u8 held, ticks, fraction, flash, steering, drift;
+static u8 held, ticks, fraction, steering, drift, turn_ticks, impact_col;
+u8 dust_ticks, spin, pose, traffic_pose, hit;
+static const u8 effect_frame[] = {0, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2,
+                                    1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0};
 static u8 displayed[32];
-u16 last_traffic;
+u16 last_traffic, prop, last_prop;
 static const signed char turns[] = {0, 1, 2, 1, 0, -1, -2, -1, 0, 0,
                                     1, 2, 2, 1, 0, -1, -2, -2, -1, 0};
 static const signed char lanes[] = {0, -1, 1, -2, 0, 1, -1, 2, 1, 0,
@@ -93,8 +98,20 @@ static short lateral(void) {
     return offset;
 }
 
-static void view(void) {
-    static u8 previous_position;
+static void animate(void) {
+    static const u8 skid[] = {0, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4,
+                                 2, 2, 2, 2, 1, 1, 1, 1, 3, 3, 3, 3};
+    if (spin) pose = skid[spin];
+    else {
+        pose = steering;
+        if (turn_ticks >= 9) pose += 2;
+        if (boost) pose += (render_id & 1) ? 5 : 10;
+    }
+    cache_player(CAR + pose);
+    if (dust_ticks) cache_dust(DUST + effect_frame[dust_ticks]);
+}
+
+static void scroll_paint(void) {
     static u8 previous_travel;
     // Four paint steps per distance unit. Stay below half a 16-step stripe
     // period per render so missed ticks cannot make the road run backwards.
@@ -102,6 +119,47 @@ static void view(void) {
     u8 step = travel - previous_travel;
     previous_travel = travel;
     if (ready) phase += step > 7 ? 7 : step;
+}
+
+static short actor_x(u8 z, signed char lane) {
+    short x = centers[z];
+    short side = 8 + z + (z >> 2);
+    if (lane == -1) return x - side;
+    if (lane == 1) return x + side;
+    if (lane == -2) return x - 17 - z * 2;
+    if (lane == 2) return x + 17 + z * 2;
+    return x;
+}
+
+static u8 needs_buffer(void) {
+    if (!ready || dust_ticks) return 1;
+    if (traffic_first && traffic_first < 96) return 1;
+    return last_traffic && (u8)last_traffic < 96;
+}
+
+static u16 object_address(short x, u8 depth) {
+    u8 col = (x - (depth_size[depth] << 2)) >> 3;
+    return ((u16)(192 + col) << 8) | (124 - depth_z[depth]);
+}
+
+// Use the same projected height and buffered rows as the approaching car.
+static void roadside(u8 depth) {
+    u8 index = section();
+    if ((index & 3) != 1 || depth < 6 || depth > 23) return;
+    u8 z = depth_z[depth];
+    u8 size = depth_size[depth];
+    short offset = 22 + z * 2 + (size << 2) + (z >> 2);
+    short x = centers[z];
+    if (index & 4) x -= offset;
+    else x += offset;
+    if (x < 16 || x >= 232) return;
+    prop = object_address(x, depth);
+    cache_prop(SCENERY + (index & 12) + size);
+}
+
+static void view(void) {
+    static u8 previous_position;
+    scroll_paint();
     short bend = curve();
     if (!ready || previous_position != position || curvature != -bend * 2) {
         previous_position = position;
@@ -111,48 +169,40 @@ static void view(void) {
     }
     u8 depth = distance & 31;
     u8 zcar = depth_z[depth];
-    short x = centers[zcar];
     signed char lane = lanes[section()];
-    if (lane == 2 || lane == -2) {
-        short shoulder = 17 + zcar * 2;
-        x += lane == -2 ? -shoulder : shoulder;
-    } else if (lane) {
-        short side = 8 + zcar + (zcar >> 2);
-        x += lane == -1 ? -side : side;
-    }
+    short x = actor_x(zcar, lane);
     u8 size = depth_size[depth];
     u8 kind = lane == 2 || lane == -2 ? 8 : (section() & 1) << 2;
     u16 traffic = 0;
-    if (x >= 16 && x < 232 && band_first[depth]) {
-        u8 col = (x - (size << 2)) >> 3;
-        u8 y = 124 - zcar;
-        traffic = ((u16)(192 + col) << 8) | y;
+    prop = 0;
+    traffic_pose = TRAFFIC + kind + size;
+    if (spin) {
+        traffic = ((u16)impact_col << 8) | 90;
+        traffic_first = 90;
+        traffic_end = 112;
+        traffic_pose = BURST + effect_frame[spin];
+    } else if (!hit && x >= 16 && x < 232 && band_first[depth]) {
+        traffic = object_address(x, depth);
         traffic_first = band_first[depth];
         traffic_end = band_end[depth];
+        roadside(depth);
     } else {
         traffic_first = traffic_end = 0;
     }
-    overlap = !ready || (traffic && traffic_first < 96) ||
-              (last_traffic && (u8)last_traffic < 96);
-    sprite_index = TRAFFIC + kind + size;
+    overlap = needs_buffer();
+    animate();
+    if (traffic) cache_traffic(traffic_pose);
     road();
-    if (direct_traffic) {
-        clear_distant();
-        draw_screen(traffic - 0x4000);
-    } else if (traffic && !overlap) {
-        draw_actor(traffic - 0x4000);
-    }
+    if (direct_traffic) clear_distant();
+    if (traffic && (!overlap || direct_traffic)) draw_traffic(traffic - 0x4000);
     // Restore the shared window before composing overlapping actors in depth order.
     prepare_player();
-    if (traffic && overlap) draw_actor(traffic - 0x4000);
-    sprite_index = CAR + steering + (boost || flash ? 3 : 0);
+    if (traffic && overlap && !direct_traffic) draw_traffic(traffic - 0x4000);
+    draw_player();
     if (buffered) {
-        draw_actor(0x8e48);
         columns = 6;
         rows = 24;
         blit_pair(0x8e48);
-    } else {
-        draw_screen(0x8e48);
     }
     columns = 32;
     if (traffic_first && !direct_traffic) {
@@ -169,6 +219,12 @@ static void view(void) {
             if (last_traffic && last_traffic != traffic) blit_pair(last_traffic);
             if (traffic) blit_pair(traffic);
         }
+        if (prop || last_prop) {
+            columns = 4;
+            rows = 22;
+            if (last_prop && last_prop != prop) blit_pair(last_prop);
+            if (prop) blit_pair(prop);
+        }
         if (buffered) {
             columns = 5;
             rows = 24;
@@ -176,6 +232,7 @@ static void view(void) {
         }
     }
     last_traffic = traffic;
+    last_prop = prop;
     dashboard();
     ++render_id;
 }
@@ -194,7 +251,9 @@ static void encounter(void) {
     if (dx > -32 && dx < 32) {
         speed >>= 1;
         boost = 0;
-        flash = 15;
+        hit = 1;
+        impact_col = 192 + ((112 + dx) >> 3);
+        spin = dust_ticks = 24;
         hurt_sound();
         if (!--damage) result = WRECK;
     } else {
@@ -212,8 +271,11 @@ static void update(u8 clock) {
         gear ^= 1;
         bump_sound();
     }
-    steering = keys & LEFT ? 1 : keys & RIGHT ? 2 : 0;
+    u8 direction = keys & LEFT ? 1 : keys & RIGHT ? 2 : 0;
+    if (direction != steering) turn_ticks = 0;
+    steering = direction;
     if (steering) {
+        if (turn_ticks < 9) ++turn_ticks;
         move(steering == 2);
         move(steering == 2);
     }
@@ -226,11 +288,14 @@ static void update(u8 clock) {
             return;
         }
     }
-    if (flash) --flash;
+    if (spin) --spin;
+    if (dust_ticks) --dust_ticks;
+    if (!speed && (pressed & GAS)) dust_ticks = 24;
     if (boost) --boost;
-    if ((pressed & TURBO) && turbos && !boost) {
+    if ((pressed & TURBO) && turbos && !boost && !spin) {
         --turbos;
         boost = 100;
+        dust_ticks = 24;
         kick_sound();
     }
     u8 grass = position < 16 || position > 240;
@@ -251,6 +316,7 @@ static void update(u8 clock) {
     fraction += speed;
     if (fraction < speed) {
         ++distance;
+        if (!(distance & 31)) hit = 0;
         score += 20;
         if ((distance & 31) == 27) encounter();
         if (distance >= 640) result = FINISH;
@@ -259,7 +325,8 @@ static void update(u8 clock) {
 
 void play(void) {
     for (;;) {
-        ready = speed = gear = boost = result = flash = passes = 0;
+        ready = speed = gear = boost = result = passes = 0;
+        spin = dust_ticks = hit = turn_ticks = 0;
         steering = fraction = ticks = phase = distance = score = 0;
         position = 128;
         drift = 90;
@@ -278,10 +345,21 @@ void play(void) {
             while (clock != now && !result) update(clock++);
             view();
         }
-        for (u8 i = 0; i < 3; ++i) {
-            sprite_index = NOTICE + (result - 1) * 3 + i;
-            draw_screen(0x8844 + ((u16)i * 1280));
+        // Let a fatal impact finish animating before painting the result panel.
+        while (spin) {
+            u8 now = game_updates_required;
+            if (now == clock) continue;
+            while (clock != now && spin) {
+                ++clock;
+                --spin;
+                --dust_ticks;
+            }
+            view();
         }
+        sprite_index = NOTICE + result - 1;
+        draw_screen(0x8770);
+        sprite_index = RESTART;
+        draw_screen(0x8762);
         while (v6_action_code & SHIFT) {}
         while (!(v6_action_code & SHIFT)) {}
     }

@@ -24,6 +24,55 @@ def save(name, data):
     (OUT / (name + ".BIN")).write_bytes(data + bytes(len(data) % 2))
 
 
+def write_pixel(mask, byte):
+    if not mask:
+        return [{0: "    mov m, b", 255: "    mov m, c"}.get(byte, f"    mvi m, {byte}")]
+    if mask == 255:
+        return []
+    return ["    mov a, m", f"    ani {mask}"] + ([f"    ori {byte}"] if byte else []) + ["    mov m, a"]
+
+
+def sprite_bank(name, images, bank):
+    """Assemble relocatable, straight-line draws for the active pose caches."""
+    labels = [f"frame_{i}" for i in range(len(images) + 1)]
+    code = [".word " + ", ".join(labels)]
+    for label, image in zip(labels, images):
+        code.extend([".align 32", label + ":"])
+        mask = image.point(lambda p: 15 if p == 16 else 0)
+        data = list(zip(planes(mask), planes(image)))
+        width = image.width // 8
+        for j in range(4 * width):
+            if j:
+                code.append("    mov l, d")
+                if j % width:
+                    code.append("    inr h")
+                else:
+                    code.extend(["    mov a, h", f"    adi {33 - width}", "    mov h, a"])
+            column = data[j * image.height:(j + 1) * image.height]
+            while column and column[-1][0] == 255:
+                column.pop()
+            for i, pixel in enumerate(column):
+                if i:
+                    code.append("    inr l")
+                code.extend(write_pixel(*pixel))
+        code.append("    ret")
+    code.extend([".align 32", labels[-1] + ":", ".word 0"])
+    asm, binary = OUT / (name + ".asm"), OUT / (name + ".BIN")
+    asm.write_text("\n".join(code) + "\n", encoding="ascii")
+    subprocess.run([Path("tools/local/v6asm/target/release/v6asm.exe"), asm, "-o", binary], check=True)
+    data = binary.read_bytes()
+    offsets = struct.unpack_from(f"<{len(labels)}H", data)
+    if len(data) > 32768 or offsets[-1] != len(data) - 2:
+        raise ValueError(f"{name} exceeds the sprite bank or has an invalid directory")
+    entries = []
+    for image, start, end in zip(images, offsets, offsets[1:]):
+        limit = 768 if image.height == 8 else 2048
+        if start % 32 or not 0 < end - start <= limit:
+            raise ValueError(f"{name}: invalid sprite cache span {start}..{end}")
+        entries.append(f"    .word {32768 + start}\n    .byte {(end - start) // 32}, RAM_DISK_S{bank}")
+    return entries
+
+
 def bake_sprites(images):
     """Generate masked writes and share identical column tails to fit below the stack."""
     code = ["sprite_table: .word " + ", ".join(f"pose_{i}" for i in range(len(images)))]
@@ -58,13 +107,7 @@ def bake_sprites(images):
                 break
             tails[suffix] = f"{label}_row_{i}"
             code.append(tails[suffix] + ":")
-            if not mask:
-                code.append({0: "    mov m, b", 255: "    mov m, c"}.get(byte, f"    mvi m, {byte}"))
-            elif mask != 255:
-                code.extend(["    mov a, m", f"    ani {mask}"])
-                if byte:
-                    code.append(f"    ori {byte}")
-                code.append("    mov m, a")
+            code.extend(write_pixel(mask, byte))
             if i + 1 < len(column):
                 code.append("    inr l")
         else:
@@ -79,11 +122,16 @@ def graphics():
     save("ROAD", road[:32768])
     save("MID", road[32768:49152])
     save("NEAR", road[49152:])
-    header, images = [], []
+    header, images, actors = [], [], []
     for name, frames in groups.items():
-        header.append(f"#define {name} {len(images)}")
-        images.extend(frames)
+        target = actors if name in ("CAR", "TRAFFIC", "SCENERY", "BURST", "DUST") else images
+        header.append(f"#define {name} {len(target)}")
+        target.extend(frames)
     code = bake_sprites(images)
+    code.append(f"FLAME_ALT = {len(groups['CAR']) // 3 * 2}")
+    code.append("actor_table:")
+    code.extend(sprite_bank("CARS", groups["CAR"], 0))
+    code.extend(sprite_bank("SCENE", actors[len(groups["CAR"]):], 1))
     palette = [round(r / 255 * 7) | round(g / 255 * 7) << 3 | round(b / 255 * 3) << 6
                for r, g, b in COLORS]
     code.append("game_palette: .byte " + ", ".join(map(str, palette)))

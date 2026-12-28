@@ -9,7 +9,7 @@ FLAGS := -D STACK_MAIN_PROGRAM_ADDR=0x7ffe -f obj
 CLANG := $(TOOLS)/v6clang/bin/clang.exe
 TARGET := -target i8080-unknown-v6clang
 ENGINE := $(wildcard $(GEL)/*.asm $(GEL)/*/*.asm $(GEL)/*/*/*.asm)
-ASSETS := build/FIELD.BIN build/ROAD.BIN build/MID.BIN build/NEAR.BIN build/MUSIC.BIN
+ASSETS := build/FIELD.BIN build/ROAD.BIN build/MID.BIN build/NEAR.BIN build/MUSIC.BIN build/CARS.BIN build/SCENE.BIN
 RAW := build/MUSIC.raw
 
 .DELETE_ON_ERROR:
@@ -19,7 +19,7 @@ all: build/arcade.fdd build/arcade.map
 build:
 	"$(PYTHON)" -c "from pathlib import Path; Path('build').mkdir(exist_ok=True)"
 
-$(ASSETS) $(RAW) build/sprites.asm build/sprites.h &: src/assets.py src/race.py src/skyline.png ref/Pixel\ Art\ Sports\ Car\ Turning\ Sprite\ Sheet.png $(TOOLS)/zx0/salvador.exe | build
+$(ASSETS) $(RAW) build/sprites.asm build/sprites.h &: src/assets.py src/race.py src/skyline.png ref/Pixel\ Art\ Sports\ Car\ Turning\ Sprite\ Sheet.png $(ASM) $(TOOLS)/zx0/salvador.exe | build
 	"$(PYTHON)" src\assets.py
 
 build/v6.o: Makefile scripts/runtime.py $(ASM) $(ENGINE) | build
