@@ -1,0 +1,62 @@
+"""Sample instruction addresses at jittered cycle intervals during a fixed drive."""
+from collections import Counter
+from random import Random
+
+
+def profile(symbols, run, key, value):
+    s = symbols
+
+    def region(pc):
+        if s["clear_planes"] <= pc < s["project_road"]:
+            return "Clear sprite footprints"
+        if s["project_road"] <= pc < s["blit_pair"]:
+            if (s["road_pixels"] <= pc < s["first_done"] or
+                    s["second_pixels"] <= pc < s["row_done"]):
+                return "Road pixel writes"
+            return "Road geometry and setup"
+        if s["blit_pair"] <= pc < s["draw_actor"]:
+            width = value("columns")
+            if width in (6, 32):
+                return "Buffered road to VRAM"
+            if width in (4, 5):
+                return "Sprite regions to VRAM"
+            return "Dashboard"
+        if s["draw_actor"] <= pc < s["finish_blit"]:
+            pose = value("sprite_index")
+            if pose < 6:
+                return "Player sprite"
+            if pose < 18:
+                return "Traffic sprites"
+            return "Dashboard"
+        if s["hud"] <= pc < s["view"]:
+            return "Dashboard"
+        if s["v6_gc_update"] <= pc < s["v6_gc_pause"]:
+            return "AY playback"
+        if pc >= s["setting_sfx"] or pc < s["bump_sound"]:
+            return "Other IRQ and sound"
+        if s["move"] <= pc < s["setting_sfx"]:
+            return "Simulation and main loop"
+        return "Scene setup and helpers"
+
+    rng = Random(8080)
+    hits = Counter()
+    elapsed = renders = 0
+    # Same six 200-refresh input blocks for every build. Read the byte counter
+    # per block to tolerate wraparound. RUN_HEADLESS stops on instruction edges.
+    for code, down in [(0x26, True), (0x20, True), (0x20, False),
+                       (0x27, True), (0x27, False), (0x26, True)]:
+        key(code, down)
+        start = value("render_id")
+        remaining = 200
+        while remaining:
+            sample = run(remaining, rng.randrange(800, 4001))
+            elapsed += sample["cc"]
+            remaining -= sample["frames"]
+            hits[region(sample["pc"])] += 1
+        renders += (value("render_id") - start) % 256
+    assert not value("result") and value("distance") > 0
+    print(f"{renders} renders / {elapsed} cycles = {renders * 3_000_000 / elapsed:.3f} fps")
+    print(f"Estimated cost ({hits.total()} PC samples, {elapsed / renders:.0f} cycles/render)")
+    for name, count in hits.most_common():
+        share = count / hits.total()
+        print(f"{name:26} {share:6.1%} {share * elapsed / renders:8.0f}")

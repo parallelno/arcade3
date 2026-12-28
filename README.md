@@ -13,6 +13,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-dev.ps1
 .\make.cmd           # build\arcade.fdd, arcade.rom and arcade.map
 .\make.cmd run       # build and launch Devector
 .\make.cmd test      # boot and drive two races in v6emul
+.\make.cmd profile   # benchmark a fixed 1,200-refresh drive
 ```
 
 Setup uses PowerShell, curl.exe, tar.exe and internet access on a fresh
@@ -44,13 +45,43 @@ The pixel art, route and three-channel AY loop are generated locally.
 This is a single sprint, not a frame-for-frame conversion. The skyline
 is static, with one approaching obstacle at a time and simplified impacts.
 Keyboard sampling and simulation use the nominal 50 Hz interrupt clock;
-the renderer draws about seven frames per second in v6emul.
+the renderer runs independently, averaging 14.23 fps on the v6emul drive below.
 
 `src\game.c` runs the race. `src\main.asm` loads the floppy and integrates
-the road centerline. Each scanline selects one of four two-pixel offsets
+the road centerline when steering position or curvature changes.
+Each scanline selects one of four two-pixel offsets
 and two paint phases. RAM-disk bank 0 holds distant rows, bank 1 is the
-backbuffer, and banks 2 and 3 pair closer rows with music and sprites.
+backbuffer, and banks 2 and 3 hold closer rows. Bank 2 also holds music.
+The 8080 stack streams pairs of road bytes directly to VRAM except in
+the six-byte-wide player window and the visible traffic band. Those areas
+are composited offscreen to prevent flicker. Only old sprite footprints
+are cleared in the low planes. Unchanged rows above the player are skipped
+unless traffic covers them or has just moved away.
+
 `src\race.py` defines the artwork and `src\assets.py` emits planar graphics,
-masked sprite routines and compressed AY streams. `src\test.py` drives
-the booted disk with keyboard input, checks the framebuffer and AY data,
+compiled four-plane sprites and compressed AY streams. Vehicle and dashboard
+columns use immediate writes, registers for solid bytes and shared code for
+identical column endings. Unchanged dashboard values skip formatting and drawing.
+`src\test.py` drives the booted disk with keyboard input, checks projected
+centers, framebuffer pixels, parked-car stability, road templates and AY data,
 and saves screenshots in `build`.
+
+## Profiling
+
+`profile` counts completed renders against emulated 3 MHz CPU cycles, not
+host time. It holds Up for six 200-refresh blocks, adding Space in the
+second and Right in the fourth. The cost table estimates CPU shares from
+the program counter at randomized cycle intervals. Interrupt time is
+counted separately from the interrupted work. Loading is excluded.
+
+The default four-plane build measured 341 renders in 1,200 refreshes:
+14.23 fps (211k cycles/render), up from 7.26 fps (413k cycles/render).
+The two-plane experiment reached 9.56 fps but lost vehicle colors.
+Drawing everything directly to VRAM caused visible car flicker. Compiled
+road fragments also cost more to select during steering than streaming
+the templates, so only sprites and dashboard graphics use baked code.
+
+`scripts\runtime.py` prepares build-local v6gel sources without the unused
+halt-on-return and synchronous palette entry. The original tools are not
+modified. After the external boot firmware hands off, both emulator targets
+stop and fail on any executed HLT.

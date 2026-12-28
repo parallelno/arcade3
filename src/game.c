@@ -4,19 +4,19 @@ typedef unsigned short u16;
 
 extern volatile u8 v6_action_code, game_updates_required;
 volatile u8 input_history[256];
-extern void road(void), blit(u16), blit_pair(u16), draw_actor(u16);
+extern void project_road(void), road(void), blit_pair(u16), draw_actor(u16), draw_hud(u16);
 extern void bump_sound(void), coin_sound(void), kick_sound(void), hurt_sound(void);
 enum { RIGHT = 1, LEFT = 2, GAS = 4, BRAKE = 8, TURBO = 16, SHIFT = 32 };
 enum { TIMEOUT = 1, WRECK, FINISH };
 short gradient, curvature;
-u8 centers[64], phase;
+u8 centers[64], phase, traffic_first, traffic_end;
 u8 columns, rows, sprite_index, render_id, ready;
 u8 speed, position, gear, boost, turbos, damage, seconds, result, passes;
 u16 distance, score;
 u8 starting;
 static u8 held, ticks, fraction, flash, steering, drift;
 static u8 displayed[32];
-static u16 last_traffic;
+u16 last_traffic;
 static const signed char turns[] = {0, 1, 2, 1, 0, -1, -2, -1, 0, 0,
                                     1, 2, 2, 1, 0, -1, -2, -2, -1, 0};
 static const signed char lanes[] = {0, -1, 1, -2, 0, 1, -1, 2, 1, 0,
@@ -36,14 +36,14 @@ static void draw(u8 pose, u16 addr) {
 static void hud(u8 slot, u8 pose, u8 col, u8 y) {
     if (displayed[slot] == pose) return;
     displayed[slot] = pose;
-    u16 addr = ((u16)(128 + col) << 8) | y;
-    draw(pose, addr);
-    columns = 1;
-    rows = pose == GEAR || pose == GEAR + 1 ? 32 : 10;
-    blit(addr);
+    sprite_index = pose;
+    draw_hud(((u16)(128 + col) << 8) | y);
 }
 
 static void number(u8 slot, u16 n, u8 col, u8 y, u8 count) {
+    static u16 previous[6];
+    if (ready && previous[slot] == n) return;
+    previous[slot] = n;
     static const u16 places[] = {1, 10, 100, 1000, 10000};
     while (count) {
         u16 divisor = places[--count];
@@ -57,11 +57,17 @@ static void number(u8 slot, u16 n, u8 col, u8 y, u8 count) {
 }
 
 static void dashboard(void) {
+    static u16 next_change;
+    static u8 old_damage;
     number(0, (u16)speed << 1, 14, 40, 3);
     number(3, seconds, 14, 8, 2);
     number(5, score, 2, 8, 5);
     hud(10, DIGIT + turbos, 5, 40);
     hud(11, GEAR + gear, 10, 18);
+    if (!ready) next_change = 80;
+    if (ready && old_damage == damage && distance < next_change) return;
+    if (distance >= next_change) next_change += 80;
+    old_damage = damage;
     for (u8 i = 0; i < 8; ++i) {
         hud(12 + i, BAR + (distance < (u16)(i + 1) * 80), 22 + i, 40);
         hud(20 + i, BAR + (i < damage ? 2 : 0), 23 + i, 9);
@@ -90,38 +96,53 @@ static short lateral(void) {
 }
 
 static void view(void) {
+    static u8 previous_position;
     short bend = curve();
-    gradient = lateral() + bend * 63;
-    curvature = -bend * 2;
+    if (!ready || previous_position != position || curvature != -bend * 2) {
+        previous_position = position;
+        gradient = lateral() + bend * 63;
+        curvature = -bend * 2;
+        project_road();
+    }
     u8 depth = distance & 31;
-    u8 zcar = depth < 16 ? depth : (depth - 16) * 3 + 16;
-    road();
+    u8 zcar = depth_z[depth];
     short x = centers[zcar];
     signed char lane = lanes[section()];
     if (lane == 2 || lane == -2) {
         short shoulder = 17 + zcar * 2;
-        x += lane < 0 ? -shoulder : shoulder;
+        x += lane == -2 ? -shoulder : shoulder;
     } else if (lane) {
         short side = 8 + zcar + (zcar >> 2);
-        x += lane < 0 ? -side : side;
+        x += lane == -1 ? -side : side;
     }
-    u8 size = zcar < 10 ? 0 : zcar < 24 ? 1 : zcar < 40 ? 2 : 3;
+    u8 size = depth_size[depth];
     u8 kind = lane == 2 || lane == -2 ? 8 : (section() & 1) << 2;
     u16 traffic = 0;
-    if (x >= 16 && x < 232 && depth && depth < 30) {
+    if (x >= 16 && x < 232 && band_first[depth]) {
         u8 col = (x - (size << 2)) >> 3;
         u8 y = 124 - zcar;
-        draw(TRAFFIC + kind + size, ((u16)(128 + col) << 8) | y);
         traffic = ((u16)(192 + col) << 8) | y;
-    }
-    draw(CAR + steering + (boost || flash ? 3 : 0), 0x8e48);
-    columns = 32;
-    rows = 64;
-    if (!ready) {
-        blit(0x8042);
+        traffic_first = band_first[depth];
+        traffic_end = band_end[depth];
     } else {
-        // Only the sprites touch the two low planes.
-        blit_pair(0x8042);
+        traffic_first = traffic_end = 0;
+    }
+    road();
+    if (traffic) draw(TRAFFIC + kind + size, traffic - 0x4000);
+    draw(CAR + steering + (boost || flash ? 3 : 0), 0x8e48);
+    // The player window is rounded to whole POP B pairs (six byte columns).
+    columns = 6;
+    rows = 24;
+    blit_pair(0x8e48);
+    columns = 32;
+    if (traffic_first) {
+        rows = traffic_end - traffic_first;
+        blit_pair(0x8000 + traffic_first);
+    }
+    if (!ready) {
+        rows = 64;
+        blit_pair(0xc042);
+    } else {
         columns = 4;
         rows = 22;
         if (last_traffic && last_traffic != traffic) blit_pair(last_traffic);
@@ -234,11 +255,10 @@ void play(void) {
             while (clock != now && !result) update(clock++);
             view();
         }
-        for (u8 i = 0; i < 3; ++i)
-            draw(NOTICE + (result - 1) * 3 + i, 0x8844 + ((u16)i * 1280));
-        columns = 15;
-        rows = 12;
-        blit(0x8844);
+        for (u8 i = 0; i < 3; ++i) {
+            sprite_index = NOTICE + (result - 1) * 3 + i;
+            draw_hud(0x8844 + ((u16)i * 1280));
+        }
         while (v6_action_code & SHIFT) {}
         while (!(v6_action_code & SHIFT)) {}
     }

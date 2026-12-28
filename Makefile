@@ -9,11 +9,11 @@ FLAGS := -D STACK_MAIN_PROGRAM_ADDR=0x7ffe -f obj
 CLANG := $(TOOLS)/v6clang/bin/clang.exe
 TARGET := -target i8080-unknown-v6clang
 ENGINE := $(wildcard $(GEL)/*.asm $(GEL)/*/*.asm $(GEL)/*/*/*.asm)
-ASSETS := build/FIELD.BIN build/ROAD.BIN build/MID.BIN build/NEAR.BIN build/ACTORS.BIN build/MUSIC.BIN
+ASSETS := build/FIELD.BIN build/ROAD.BIN build/MID.BIN build/NEAR.BIN build/MUSIC.BIN
 RAW := build/MUSIC.raw
 
 .DELETE_ON_ERROR:
-.PHONY: all test run
+.PHONY: all test run profile
 all: build/arcade.fdd build/arcade.map
 
 build:
@@ -22,8 +22,9 @@ build:
 $(ASSETS) $(RAW) build/sprites.asm build/sprites.h &: src/assets.py src/race.py $(TOOLS)/zx0/salvador.exe | build
 	"$(PYTHON)" src\assets.py
 
-build/v6.o: Makefile $(ASM) $(ENGINE) | build
-	"$(ASM)" "$(GEL)/v6.asm" -I "$(GEL)" $(FLAGS) -D V6_FDD=1 -D V6_CONTROLS=1 -D V6_MUSIC=1 -D V6_INTERRUPTIONS=1 -D V6_CHARS=1 -D V6_HERO=0 -D V6_ROOMS=0 -D V6_VFX=0 -o build\v6.o
+build/v6.o: Makefile scripts/runtime.py $(ASM) $(ENGINE) | build
+	"$(PYTHON)" scripts\runtime.py
+	"$(ASM)" build\v6.asm -I build -I "$(GEL)" $(FLAGS) -D V6_FDD=1 -D V6_CONTROLS=1 -D V6_MUSIC=1 -D V6_INTERRUPTIONS=1 -D V6_CHARS=1 -D V6_HERO=0 -D V6_ROOMS=0 -D V6_VFX=0 -o build\v6.o
 
 build/main.o: src/main.asm Makefile $(ASM) $(ENGINE) $(ASSETS) build/sprites.asm | build
 	"$(ASM)" src\main.asm -I "$(GEL)" $(FLAGS) -o build\main.o
@@ -44,3 +45,6 @@ run: all
 
 test: all $(RAW)
 	"$(PYTHON)" src\test.py
+
+profile: all
+	"$(PYTHON)" src\test.py --profile

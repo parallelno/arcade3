@@ -3,11 +3,14 @@ import re
 import socket
 import struct
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 import msgpack
 from PIL import Image
+from assets import planes
+from race import artwork, road_rows
 
 BUILD = Path("build")
 TOOLS = Path("tools/local")
@@ -26,8 +29,10 @@ def check(sock, stream):
         assert reply["ok"], reply
         return reply.get("data")
 
-    def run(frames):
-        request(50, haltExit=False, maxFrames=frames, maxCycles=0)
+    def run(frames, cycles=0):
+        result = request(50, haltExit=True, maxFrames=frames, maxCycles=cycles)
+        assert not result["halted"], f"HLT at PC={result['pc']:04x}"
+        return result
 
     def memory(addr, size):
         return bytes(request(93, addr=addr, len=size)["data"])
@@ -51,37 +56,123 @@ def check(sock, stream):
             run(1)
         raise AssertionError((name, target, state()))
 
-    def capture(name):
+    def screen_image():
         raw = request(-3)
         image = Image.frombytes("RGBA", (raw["width"], raw["height"]), raw["pixels"])
-        image.resize((256, 256), Image.Resampling.NEAREST).save(BUILD / (name + ".png"))
+        return image.resize((256, 256), Image.Resampling.NEAREST)
+
+    def capture(name):
+        image = screen_image()
+        image.save(BUILD / (name + ".png"))
         print(name, state())
         assert len(image.getcolors(256)) >= 10
+
+    def verify_screen(message=False):
+        # The unbuffered road intentionally differs from bank 1. Reconstruct
+        # the displayed frame from the source artwork, not the blit rectangles.
+        image = field.copy()
+        distance = value("distance")
+        section, depth = divmod(distance, 32)
+        index = min(section, 19)
+        bend = turns[index] + turns[min(index + (depth >= 16), 19)]
+        bend = max(-3, min(3, bend))
+        offset = 128 - value("position")
+        offset += offset - max(-80, min(80, offset))
+        centers = bytes(max(0, min(255, 128 + (offset + bend * (64 - z)) * z // 64))
+                        for z in range(64))
+        assert centers == memory(SYMBOLS["centers"], 64), state()
+        for z, mid in enumerate(centers):
+            mark = (paint[z] - distance) & 8
+            row = templates[z * 8 + (mark >> 1) + ((mid & 6) >> 1)]
+            image.paste(row, ((mid & 248) - 256, 126 + z))
+
+        def place(sprite, x, bottom):
+            image.paste(sprite, (x, 256 - bottom - sprite.height),
+                        sprite.point(lambda p: 0 if p == 16 else 255))
+
+        if 0 < depth < 30:
+            lane = lanes[section]
+            z = depth if depth < 16 else 3 * depth - 32
+            side = 17 + 2 * z if abs(lane) == 2 else 8 + z + z // 4
+            x = centers[z] + (side if lane > 0 else -side if lane < 0 else 0)
+            if 16 <= x < 232:
+                size = sum(z >= limit for limit in (10, 24, 40))
+                kind = 8 if abs(lane) == 2 else 4 * (section % 2)
+                place(groups["TRAFFIC"][kind + size], (x - 4 * size) & ~7, 124 - z)
+        pose = value("steering") + (3 if value("boost") or value("flash") else 0)
+        place(groups["CAR"][pose], 112, 72)
+        if message:
+            for i in range(3):
+                place(groups["NOTICE"][3 * (value("result") - 1) + i], 64 + 40 * i, 68)
+        for col, y, digits in [(14, 40, f"{2 * value('speed'):03}"),
+                               (14, 8, f"{value('seconds'):02}"), (2, 8, f"{value('score'):05}"),
+                               (5, 40, str(value("turbos")))]:
+            for i, digit in enumerate(digits):
+                place(groups["DIGIT"][int(digit)], (col + i) * 8, y)
+        place(groups["GEAR"][value("gear")], 80, 18)
+        damage = value("damage")
+        for i in range(8):
+            place(groups["BAR"][int(distance < 80 * (i + 1))], 176 + i * 8, 40)
+            place(groups["BAR"][2 if i < damage else 0], 184 + i * 8, 9)
+        expected = bytes(planes(image))
+        actual = memory(0x8000, 32768)
+        if actual != expected:
+            addr = next(i for i in range(len(actual)) if actual[i] != expected[i])
+            raise AssertionError((state(), hex(0x8000 + addr), actual[addr], expected[addr]))
+
+    def check_render():
+        start = value("render_id")
+        elapsed = 0
+        while value("render_id") == start:
+            elapsed += run(0, 400)["frames"]
+            assert elapsed < 10, state()
+        verify_screen()
+        run(10 - elapsed)
 
     request(2)
     key(0x70, True)
     key(0x71, True)
     request(5)
-    run(220)
+    # The machine's external boot firmware can halt while waiting for reset.
+    request(50, haltExit=False, maxFrames=220, maxCycles=0)
     rom = (BUILD / "arcade.rom").read_bytes()
     assert memory(0x100, len(rom)) == rom, "firmware boot failed"
+    assert "set_palette" not in SYMBOLS and "set_palette_int" in SYMBOLS
     key(0x70, False)
     key(0x71, False)
     request(6)
     until("ready", 1, 1600)
     run(10)
     capture("start")
-    for address, name in ((0x58000, "ROAD"), (0x7C000, "MID"), (0x8C000, "NEAR")):
-        data = (BUILD / (name + ".BIN")).read_bytes()
-        assert memory(address, len(data)) == data, name
+    def verify_templates():
+        for address, name in ((0x58000, "ROAD"), (0x7C000, "MID"), (0x8C000, "NEAR")):
+            data = (BUILD / (name + ".BIN")).read_bytes()
+            assert memory(address, len(data)) == data, name
+
+    verify_templates()
     assert value("setting_music")
+    if sys.argv[1:] == ["--profile"]:
+        from perf import profile
+        profile(SYMBOLS, run, key, value)
+        return
+    field, groups = artwork()
+    templates = list(road_rows())
+    paint = memory(SYMBOLS["paint"], 64)
+    lanes = struct.unpack("20b", memory(SYMBOLS["lanes"], 20))
+    turns = struct.unpack("20b", memory(SYMBOLS["turns"], 20))
+    parked = screen_image().crop((112, 160, 152, 184)).tobytes()
+    for _ in range(120):
+        run(1)
+        assert screen_image().crop((112, 160, 152, 184)).tobytes() == parked, "car flicker"
+    verify_screen()
     start = value("render_id")
     clock = value("game_updates_required")
     key(UP, True)
     run(200)
     capture("launch")
-    assert (value("render_id") - start) % 256 >= 26
-    assert (value("game_updates_required") - clock) % 256 >= 190
+    assert (value("render_id") - start) % 256 >= 40
+    interrupts = (value("game_updates_required") - clock) % 256
+    assert interrupts >= 190, interrupts
     assert value("damage") == 7 and value("distance") >= 27
     key(SPACE, True)
     run(15)
@@ -105,6 +196,7 @@ def check(sock, stream):
     run(1300)
     capture("timeout")
     assert value("result") == 1
+    verify_screen(message=True)
     key(SPACE, True)
     run(30)
     key(SPACE, False)
@@ -125,7 +217,10 @@ def check(sock, stream):
         target = targets[value("distance") // 32]
         key(RIGHT, pos < target - 15)
         key(LEFT, pos > target + 15)
-        run(10)
+        if step % 5 == 2 and value("distance") < 600:
+            check_render()
+        else:
+            run(10)
         if value("result"):
             break
     run(25)
@@ -133,12 +228,8 @@ def check(sock, stream):
     assert value("result") == 3 and value("distance") == 640, state()
     assert value("score") == 12800 + 500 * value("passes")
     assert value("passes") + 8 - value("damage") == 20
-    field = (BUILD / "FIELD.BIN").read_bytes()
-    screen = memory(0x8000, 32768)
-    assert screen == memory(0x68000, 32768), "incomplete backbuffer copy"
-    for col in range(0, 32768, 256):
-        skyline = slice(col + 130, col + 256)
-        assert screen[skyline] == field[skyline], ("skyline overwritten", col)
+    verify_screen(message=True)
+    verify_templates()
     until("v6_gc_buffer_idx", 48, 550)
     source = (BUILD / "MUSIC.raw").read_bytes()
     for reg in range(14):
@@ -168,4 +259,5 @@ with subprocess.Popen([
             check(connection, stream)
     finally:
         emulator.terminate()
-print("Boot, controls, collision, timeout, replay, finish, screen integrity and AY passed.")
+if not sys.argv[1:]:
+    print("Boot, controls, collision, timeout, replay, finish, screen integrity and AY passed.")

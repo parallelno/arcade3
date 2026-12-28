@@ -1,4 +1,4 @@
-"""Build Vector planes, masked stack sprites and a register-stream AY song."""
+"""Build Vector planes, compiled sprites and a register-stream AY song."""
 import struct
 import subprocess
 from pathlib import Path
@@ -24,6 +24,54 @@ def save(name, data):
     (OUT / (name + ".BIN")).write_bytes(data + bytes(len(data) % 2))
 
 
+def bake_sprites(images):
+    """Generate masked writes and share identical column tails to fit below the stack."""
+    code = ["sprite_table: .word " + ", ".join(f"pose_{i}" for i in range(len(images)))]
+    routines = {}
+    for i, image in enumerate(images):
+        assert image.width % 8 == 0
+        width = image.width // 8
+        code.append(f"pose_{i}:")
+        mask = image.point(lambda p: 15 if p == 16 else 0)
+        data = list(zip(planes(mask), planes(image)))
+        for j in range(4 * width):
+            column = data[j * image.height:(j + 1) * image.height]
+            while column and column[-1][0] == 255:
+                column.pop()
+            label = routines.setdefault(tuple(column), f"column_{len(routines)}")
+            if j == 4 * width - 1:
+                code.append(f"    jmp {label}")
+                break
+            code.extend([f"    call {label}", "    mov l, d"])
+            if (j + 1) % width:
+                code.append("    inr h")
+            else:
+                code.extend(["    mov a, h", f"    adi {33 - width}", "    mov h, a"])
+    tails = {}
+    for column in sorted(routines, key=len, reverse=True):
+        label = routines[column]
+        code.append(f"{label}:")
+        for i, (mask, byte) in enumerate(column):
+            suffix = column[i:]
+            if suffix in tails:
+                code.append(f"    jmp {tails[suffix]}")
+                break
+            tails[suffix] = f"{label}_row_{i}"
+            code.append(tails[suffix] + ":")
+            if not mask:
+                code.append({0: "    mov m, b", 255: "    mov m, c"}.get(byte, f"    mvi m, {byte}"))
+            elif mask != 255:
+                code.extend(["    mov a, m", f"    ani {mask}"])
+                if byte:
+                    code.append(f"    ori {byte}")
+                code.append("    mov m, a")
+            if i + 1 < len(column):
+                code.append("    inr l")
+        else:
+            code.append("    ret")
+    return code
+
+
 def graphics():
     field, groups = artwork()
     save("FIELD", bytes(planes(field)))
@@ -31,53 +79,28 @@ def graphics():
     save("ROAD", road[:32768])
     save("MID", road[32768:49152])
     save("NEAR", road[49152:])
-    actors = bytearray()
-    header, table, code = [], [], []
-    columns = {}
-    for name, images in groups.items():
-        header.append(f"#define {name} {len(table)}")
-        for image in images:
-            assert image.width % 8 == 0
-            shape = f"shape_{len(table)}"
-            table.append(f"    .word {0x8000 + len(actors)}, {shape}")
-            mask = bytes(planes(image.point(lambda p: 15 if p == 16 else 0)))
-            for m, bits in zip(mask, planes(image)):
-                if m != 255:
-                    actors.extend((m, bits))
-            pattern = []
-            width = image.width // 8
-            for i in range(width):
-                part = mask[i * image.height:(i + 1) * image.height]
-                kind = bytes(min(m, 1) if m != 255 else 255 for m in part)
-                pattern.append(columns.setdefault(kind, f"col_{len(columns)}"))
-            sequence = (pattern + [f"plane_{width}"]) * 3 + pattern + ["finish_blit"]
-            code.append(f"{shape}: .word " + ", ".join(sequence))
-    for width in range(1, 6):
-        code.extend([f"plane_{width}:", "    mov a, h", f"    adi {32 - width}",
-                     "    mov h, a", "    jmp dispatch"])
-    for mask, name in columns.items():
-        code.append(name + ":")
-        active = mask.rstrip(b"\xff")
-        first = len(active) - len(active.lstrip(b"\xff"))
-        for i, m in enumerate(active):
-            if m != 255:
-                if i == first:
-                    code.append("    ei")
-                code.append("    pop b")
-                if m:
-                    code.extend(["    mov a, m", "    ana c", "    ora b", "    mov m, a"])
-                else:
-                    code.append("    mov m, b")
-            code.append("    inr l")
-        if active:
-            code.extend(["    mov a, l", f"    sui {len(active)}", "    mov l, a"])
-        code.extend(["    inr h", "    jmp dispatch"])
-    actors.extend(round(r / 255 * 7) | round(g / 255 * 7) << 3 | round(b / 255 * 3) << 6
-                  for r, g, b in COLORS)
-    save("ACTORS", actors)
+    header, images = [], []
+    for name, frames in groups.items():
+        header.append(f"#define {name} {len(images)}")
+        images.extend(frames)
+    code = bake_sprites(images)
+    palette = [round(r / 255 * 7) | round(g / 255 * 7) << 3 | round(b / 255 * 3) << 6
+               for r, g, b in COLORS]
+    code.append("game_palette: .byte " + ", ".join(map(str, palette)))
+    # The stack copier transfers pairs of rows. Round the traffic band outwards.
+    depths = [t if t < 16 else 16 + 3 * (t - 16) for t in range(32)]
+    sizes = [sum(z >= limit for limit in (10, 24, 40)) for z in depths]
+    first, end = [], []
+    for t, (z, size) in enumerate(zip(depths, sizes)):
+        y = 124 - z
+        height = groups["TRAFFIC"][size].height
+        first.append(y & ~1 if 0 < t < 30 else 0)
+        end.append((y + height + 1) & ~1 if 0 < t < 30 else 0)
+    for key, values in (("depth_z", depths), ("depth_size", sizes),
+                        ("band_first", first), ("band_end", end)):
+        header.append(f"static const u8 {key}[] = {{" + ", ".join(map(str, values)) + "};")
     (OUT / "sprites.h").write_text("\n".join(header) + "\n", encoding="ascii")
-    (OUT / "sprites.asm").write_text("\n".join(["sprite_table:", *table, *code]) + "\n",
-                                     encoding="ascii")
+    (OUT / "sprites.asm").write_text("\n".join(code) + "\n", encoding="ascii")
 
 
 def music():
@@ -109,5 +132,6 @@ def music():
     save("MUSIC", song)
 
 
-graphics()
-music()
+if __name__ == "__main__":
+    graphics()
+    music()

@@ -1,4 +1,5 @@
-.global main, road, blit, blit_pair, draw_actor
+.global main, project_road, road, blit_pair, draw_actor, draw_hud
+.global road_pixels, first_done, second_pixels, row_done, finish_blit, clear_planes
 .global bump_sound, coin_sound, kick_sound, hurt_sound
 .include "common/v6_consts.asm"
 .include "common/v6_macros.asm"
@@ -9,10 +10,9 @@ FIELD_LEN .filesize "build/FIELD.BIN"
 ROAD_LEN .filesize "build/ROAD.BIN"
 MID_LEN .filesize "build/MID.BIN"
 NEAR_LEN .filesize "build/NEAR.BIN"
-ACTORS_LEN .filesize "build/ACTORS.BIN"
 MUSIC_LEN .filesize "build/MUSIC.BIN"
 WORK = RAM_DISK_M_BACKBUFF | RAM_DISK_M_8F
-.if ACTORS_LEN + NEAR_LEN > 0x8000 || MUSIC_LEN + 0x8ee0 > 0xa000 || ROAD_LEN != 0x8000 || MID_LEN != 0x4000 || NEAR_LEN != 0x4000
+.if MUSIC_LEN + 0x8ee0 > 0xa000 || ROAD_LEN != 0x8000 || MID_LEN != 0x4000 || NEAR_LEN != 0x4000
     .error "asset exceeds RAM-disk window"
 .endif
 
@@ -21,18 +21,17 @@ main:
             call loading_bar
             mvi a, PALETTE_UPD_REQ_YES
             sta v6_palette_update_request
-            hlt
             call v6_sfx_player_init
             lxi h, files
             mvi d, 0x87
-            mvi e, 6
+            mvi e, 5
 load_resource:
             push d
             push h
             call fdd_load
             jc disk_error
             pop h
-            lxi b, actors_file - files
+            lxi b, field_file - files
             dad b
             pop d
             push h
@@ -51,8 +50,8 @@ load_resource:
             shld controls_check_func_ptr
             mvi a, RAM_DISK_S_BACKBUFF
             call copy_room
-            lxi h, 0x8000 + ACTORS_LEN - 16
-            mvi a, RAM_DISK_S3
+            lxi h, game_palette
+            xra a
             call copy_palette_request_update
             jmp play
 
@@ -95,7 +94,7 @@ bar_palette:
             mvi a, 1
             mov c, a
             call bar_columns
-            mvi b, 18
+            mvi b, 15
             mvi c, 255
             xra a
             call bar_columns
@@ -139,12 +138,89 @@ copy_room:
             lxi b, 0x8000
             jmp mem_copy_from_ram_disk
 
+.macro CLEAR_PAIR(width, height)
+            mov e, l
+            mvi c, 2
+@plane:
+            mvi b, width
+@column:
+            xra a
+            .loop height
+                mov m, a
+                inr l
+            .endloop
+            mov l, e
+            inr h
+            dcr b
+            jnz @column
+            mov a, h
+            adi 32 - width
+            mov h, a
+            dcr c
+            jnz @plane
+.endmacro
+
+.macro ROAD_PAIRS(count)
+            .loop count
+                pop b
+                mov m, c
+                inr h
+                mov m, b
+                inr h
+            .endloop
+.endmacro
+
+; Only columns 14..19 on rows 72..95 need the player backbuffer.
+; Keep the stack source bank and BC intact across both mapping changes.
+.macro ROAD_PLANE()
+            ; The first POP immediately follows EI so IRQ repair has valid BC.
+            mov m, c
+            inr h
+            mov m, b
+            inr h
+            ROAD_PAIRS(6)
+            mov a, l
+            sui 72
+            cpi 24
+            jnc @plain
+            lda v6_ram_disk_mode
+            sta @restore + 1
+            ori WORK
+            RAM_DISK_ON_BANK()
+            ROAD_PAIRS(3)
+@restore:
+            mvi a, 0
+            RAM_DISK_ON_BANK()
+            jmp @right
+@plain:
+            ROAD_PAIRS(3)
+@right:
+            ROAD_PAIRS(6)
+.endmacro
+
+; Only the two low planes need erasing; the road replaces the high planes.
+clear_planes:
+            mvi a, WORK
+            RAM_DISK_ON_BANK()
+            lxi h, 0xce48
+            CLEAR_PAIR(5, 24)
+            lhld last_traffic
+            mov a, h
+            ora a
+            jz clear_done
+            ; Keep the maximum traffic footprint below the skyline.
+            mov a, l
+            cpi 109
+            jc clear_traffic
+            mvi l, 108
+clear_traffic:
+            CLEAR_PAIR(4, 22)
+clear_done:
+            RAM_DISK_OFF()
+            ret
+
 ; Integrate the centerline in 10.6 fixed point from horizon to bumper.
-; Each scanline selects a window of a 1024-byte perspective template.
-; Two high planes encode grass/asphalt/curb/paint. Clear the sprite planes.
-road:
-            lda phase
-            sta road_phase + 1
+project_road:
             lhld curvature
             shld curve_step + 1
             lhld gradient
@@ -189,19 +265,43 @@ curve_step:
             mov a, c
             cpi <(centers + 64)
             jnz center_row
+            ret
+
+road:
+            call clear_planes
+            lda phase
+            sta road_phase + 1
             lxi h, 0
             dad sp
             shld restore_stack + 1
             lxi d, centers + 63
             mvi l, 66
-            mvi a, RAM_DISK_S3 | WORK
+            mvi a, RAM_DISK_S3
 road_bank:
-            di
-            RAM_DISK_ON_BANK()
-            ei
+            sta source_bank + 1
             mvi a, 0xfc
 road_row:
+            ; Park SP before changing banks or reusing BC for the row cache.
+            ; Otherwise IRQ repair writes BC over the last template word.
+            lxi sp, STACK_TEMP_ADDR
             sta row_base + 1
+            ; Buffer the traffic band, write other road pixels directly.
+            lda traffic_end
+            cmp l
+            jc source_bank
+            jz source_bank
+            lda traffic_first
+            cmp l
+            jz buffer_row
+            jnc source_bank
+buffer_row:
+            lda source_bank + 1
+            ori WORK
+            jmp select_row
+source_bank:
+            mvi a, 0
+select_row:
+            RAM_DISK_ON_BANK()
             mov a, l
             sta road_y + 1
             cma
@@ -228,55 +328,86 @@ row_base:
             jnc no_four
             inr h
 no_four:
-            ; Negate the byte shift, retaining bit 7 for the two-pixel phase.
-            ani 0x9f
+            ; Bit 2 selected the page. Move original bit 1 to the half-page.
+            ani 0x5f
+            cpi 64
+            jc byte_offset
+            adi 64
+byte_offset:
             cma
             adi 33
             mov l, a
+            ; The source address identifies both the shift and paint phase.
+            ; Never reuse a row that contained a sprite or the end banner.
+            lda road_y + 1
+            cpi 96
+            jc draw_row
+            sui 96
+            add a
+            adi <row_cache
+            mov c, a
+            mvi a, >row_cache
+            aci 0
+            mov b, a
+            lda v6_ram_disk_mode
+            ani WORK
+            jnz invalidate_row
+            ldax b
+            cmp h
+            jnz cache_row
+            inx b
+            ldax b
+            cmp l
+            jnz cache_offset
+            lda road_y + 1
+            mov l, a
+            jmp row_done
+invalidate_row:
+            xra a
+            stax b
+            jmp draw_row
+cache_row:
+            mov a, h
+            stax b
+            inx b
+cache_offset:
+            mov a, l
+            stax b
+draw_row:
+            mov a, l
             adi 64
             sta second_x + 1
             mov a, h
             sta second_x + 2
             di
             sphl
+            ei
+            pop b
 road_y:
             lxi h, 0x8000
-            ei
-            .loop 16
-                pop b
-                mov m, c
-                inr h
-                mov m, b
-                inr h
-            .endloop
+road_pixels:
+            ROAD_PLANE()
+first_done:
             mov a, l
-            di
 second_x:
             lxi h, 0
+            di
             sphl
+            ei
+            pop b
             mov l, a
             mvi h, 0xa0
-            ei
-            .loop 16
-                pop b
-                mov m, c
-                inr h
-                mov m, b
-                inr h
-            .endloop
-            xra a
-            .loop 64
-                mov m, a
-                inr h
-            .endloop
+second_pixels:
+            ROAD_PLANE()
+row_done:
             inr l
             mov a, l
             cpi 82
-            mvi a, RAM_DISK_S2 | WORK
+            mvi a, RAM_DISK_S2
             jz road_bank
             mov a, l
             cpi 98
-            mvi a, RAM_DISK_S0 | WORK
+            mvi a, RAM_DISK_S0
             jz road_bank
             mov a, l
             cpi 130
@@ -285,13 +416,7 @@ second_x:
             sui 4
             jmp road_row
 
-blit:
-            mvi a, 4
-            jmp plane_count
 blit_pair:
-            mvi a, 2
-plane_count:
-            sta blit_planes + 1
             mvi a, RAM_DISK_S_BACKBUFF
 copy_rect:
             xchg
@@ -325,8 +450,7 @@ copy_bank:
             di
             RAM_DISK_ON_BANK()
             xchg
-blit_planes:
-            mvi d, 4
+            mvi d, 2
 copy_plane:
             mvi e, 3
 copy_column:
@@ -365,47 +489,32 @@ plane_step:
             jmp finish_blit
 
 draw_actor:
-            push h
-            lda sprite_index
-            mov l, a
-            mvi a, RAM_DISK_S3 | WORK
-            sta sprite_bank + 1
-            mvi h, 0
-            dad h
-            dad h
-            lxi d, sprite_table
-            dad d
-            mov a, m
-            sta sprite_sp + 1
-            inx h
-            mov a, m
-            sta sprite_sp + 2
-            inx h
-            mov e, m
-            inx h
-            mov d, m
-            pop b
-            lxi h, 0
-            dad sp
-            shld restore_stack + 1
-            mov h, b
-            mov l, c
-sprite_bank:
-            mvi a, 0
-            di
+            mvi a, WORK
             RAM_DISK_ON_BANK()
-sprite_sp:
-            lxi sp, 0
-; DE walks column addresses. Leave BC intact for v6gel IRQ stack repair.
-dispatch:
-            ldax d
-            sta column_jump + 1
-            inx d
-            ldax d
-            sta column_jump + 2
-            inx d
-column_jump:
+            call draw_hud
+            RAM_DISK_OFF()
+            ret
+
+; Compiled columns use D for the row origin and B/C for solid bytes.
+draw_hud:
+            xchg
+            lda sprite_index
+            add a
+            mov l, a
+            mvi h, 0
+            lxi b, sprite_table
+            dad b
+            mov a, m
+            inx h
+            mov h, m
+            mov l, a
+            shld panel_jump + 1
+            xchg
+            mov d, l
+            lxi b, 255
+panel_jump:
             jmp 0
+
 .include "build/sprites.asm"
 finish_blit:
             di
@@ -423,19 +532,22 @@ disk_error:
             out 2
             mvi a, 7
             out 0x0c
-            hlt
+disk_stopped:
+            jmp disk_stopped
 
 music_name:  .text "MUSIC   BIN"
-actors_name: .text "ACTORS  BIN"
 field_name:  .text "FIELD   BIN"
 road_name:   .text "ROAD    BIN"
 mid_name:    .text "MID     BIN"
 near_name:   .text "NEAR    BIN"
 files:
             FDD_LOAD_PARAMS(music_name, RAM_DISK_S2, _gc_song_data, MUSIC_LEN)
-actors_file:
-            FDD_LOAD_PARAMS(actors_name, RAM_DISK_S3, 0x8000, ACTORS_LEN)
+field_file:
             FDD_LOAD_PARAMS(field_name, RAM_DISK_S1, 0x8000, FIELD_LEN)
             FDD_LOAD_PARAMS(road_name, RAM_DISK_S0, 0x8000, ROAD_LEN)
             FDD_LOAD_PARAMS(mid_name, RAM_DISK_S2, 0xc000, MID_LEN)
             FDD_LOAD_PARAMS(near_name, RAM_DISK_S3, 0xc000, NEAR_LEN)
+
+.pack
+row_cache:  .storage (130 - 96) * 2
+.endpack
