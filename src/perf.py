@@ -7,9 +7,11 @@ def profile(symbols, run, key, value):
     s = symbols
 
     def region(pc):
-        if s["clear_planes"] <= pc < s["project_road"]:
+        if s["clear_player"] <= pc < s["project_road"]:
             return "Clear sprite footprints"
-        if s["project_road"] <= pc < s["blit_pair"]:
+        if s["prepare_player"] <= pc < s["blit_pair"]:
+            return "Player window restore"
+        if s["project_road"] <= pc < s["prepare_player"]:
             if (s["road_pixels"] <= pc < s["first_done"] or
                     s["second_pixels"] <= pc < s["row_done"]):
                 return "Road pixel writes"
@@ -40,13 +42,15 @@ def profile(symbols, run, key, value):
 
     rng = Random(8080)
     hits = Counter()
-    elapsed = renders = 0
+    elapsed = renders = players = traffic = 0
     # Same six 200-refresh input blocks for every build. Read the byte counter
     # per block to tolerate wraparound. RUN_HEADLESS stops on instruction edges.
     for code, down in [(0x26, True), (0x20, True), (0x20, False),
                        (0x27, True), (0x27, False), (0x26, True)]:
         key(code, down)
         start = value("render_id")
+        player_start = value("direct_count")
+        traffic_start = value("traffic_count")
         remaining = 200
         while remaining:
             sample = run(remaining, rng.randrange(800, 4001))
@@ -54,8 +58,11 @@ def profile(symbols, run, key, value):
             remaining -= sample["frames"]
             hits[region(sample["pc"])] += 1
         renders += (value("render_id") - start) % 256
+        players += (value("direct_count") - player_start) % 256
+        traffic += (value("traffic_count") - traffic_start) % 256
     assert not value("result") and value("distance") > 0
     print(f"{renders} renders / {elapsed} cycles = {renders * 3_000_000 / elapsed:.3f} fps")
+    print(f"Direct draws: {players} player, {traffic} traffic")
     print(f"Estimated cost ({hits.total()} PC samples, {elapsed / renders:.0f} cycles/render)")
     for name, count in hits.most_common():
         share = count / hits.total()

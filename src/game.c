@@ -4,13 +4,15 @@ typedef unsigned short u16;
 
 extern volatile u8 v6_action_code, game_updates_required;
 volatile u8 input_history[256];
-extern void project_road(void), road(void), blit_pair(u16), draw_actor(u16), draw_hud(u16);
+extern void project_road(void), road(void), blit_pair(u16), draw_actor(u16), draw_screen(u16);
+extern void prepare_player(void), clear_distant(void);
 extern void bump_sound(void), coin_sound(void), kick_sound(void), hurt_sound(void);
 enum { RIGHT = 1, LEFT = 2, GAS = 4, BRAKE = 8, TURBO = 16, SHIFT = 32 };
 enum { TIMEOUT = 1, WRECK, FINISH };
 short gradient, curvature;
 u8 centers[64], phase, traffic_first, traffic_end;
-u8 columns, rows, sprite_index, render_id, ready;
+u8 columns, rows, sprite_index, render_id, ready, buffered, overlap;
+u8 direct_traffic;
 u8 speed, position, gear, boost, turbos, damage, seconds, result, passes;
 u16 distance, score;
 u8 starting;
@@ -21,23 +23,19 @@ static const signed char turns[] = {0, 1, 2, 1, 0, -1, -2, -1, 0, 0,
                                     1, 2, 2, 1, 0, -1, -2, -2, -1, 0};
 static const signed char lanes[] = {0, -1, 1, -2, 0, 1, -1, 2, 1, 0,
                                     -1, 2, 1, 0, -2, -1, 1, 0, -1, 1};
+// Half-density perspective coordinates: each paint step moves two foreground rows.
 const u8 paint[] = {
-    0, 9, 17, 24, 30, 35, 40, 44, 48, 51, 54, 57, 60, 63, 65, 67,
-    69, 71, 73, 75, 77, 79, 80, 82, 83, 85, 86, 87, 88, 89, 90, 91,
-    92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-    108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123
+    0, 4, 8, 12, 15, 17, 20, 22, 24, 25, 27, 28, 30, 31, 32, 33,
+    34, 35, 36, 37, 38, 39, 40, 41, 41, 42, 43, 43, 44, 44, 45, 45,
+    46, 46, 47, 47, 48, 48, 49, 49, 50, 50, 51, 51, 52, 52, 53, 53,
+    54, 54, 55, 55, 56, 56, 57, 57, 58, 58, 59, 59, 60, 60, 61, 61
 };
-
-static void draw(u8 pose, u16 addr) {
-    sprite_index = pose;
-    draw_actor(addr);
-}
 
 static void hud(u8 slot, u8 pose, u8 col, u8 y) {
     if (displayed[slot] == pose) return;
     displayed[slot] = pose;
     sprite_index = pose;
-    draw_hud(((u16)(128 + col) << 8) | y);
+    draw_screen(((u16)(128 + col) << 8) | y);
 }
 
 static void number(u8 slot, u16 n, u8 col, u8 y, u8 count) {
@@ -97,6 +95,13 @@ static short lateral(void) {
 
 static void view(void) {
     static u8 previous_position;
+    static u8 previous_travel;
+    // Four paint steps per distance unit. Stay below half a 16-step stripe
+    // period per render so missed ticks cannot make the road run backwards.
+    u8 travel = ((u8)distance << 2) | (fraction >> 6);
+    u8 step = travel - previous_travel;
+    previous_travel = travel;
+    if (ready) phase += step > 7 ? 7 : step;
     short bend = curve();
     if (!ready || previous_position != position || curvature != -bend * 2) {
         previous_position = position;
@@ -127,15 +132,30 @@ static void view(void) {
     } else {
         traffic_first = traffic_end = 0;
     }
+    overlap = !ready || (traffic && traffic_first < 96) ||
+              (last_traffic && (u8)last_traffic < 96);
+    sprite_index = TRAFFIC + kind + size;
     road();
-    if (traffic) draw(TRAFFIC + kind + size, traffic - 0x4000);
-    draw(CAR + steering + (boost || flash ? 3 : 0), 0x8e48);
-    // The player window is rounded to whole POP B pairs (six byte columns).
-    columns = 6;
-    rows = 24;
-    blit_pair(0x8e48);
+    if (direct_traffic) {
+        clear_distant();
+        draw_screen(traffic - 0x4000);
+    } else if (traffic && !overlap) {
+        draw_actor(traffic - 0x4000);
+    }
+    // Restore the shared window before composing overlapping actors in depth order.
+    prepare_player();
+    if (traffic && overlap) draw_actor(traffic - 0x4000);
+    sprite_index = CAR + steering + (boost || flash ? 3 : 0);
+    if (buffered) {
+        draw_actor(0x8e48);
+        columns = 6;
+        rows = 24;
+        blit_pair(0x8e48);
+    } else {
+        draw_screen(0x8e48);
+    }
     columns = 32;
-    if (traffic_first) {
+    if (traffic_first && !direct_traffic) {
         rows = traffic_end - traffic_first;
         blit_pair(0x8000 + traffic_first);
     }
@@ -143,13 +163,17 @@ static void view(void) {
         rows = 64;
         blit_pair(0xc042);
     } else {
-        columns = 4;
-        rows = 22;
-        if (last_traffic && last_traffic != traffic) blit_pair(last_traffic);
-        if (traffic) blit_pair(traffic);
-        columns = 5;
-        rows = 24;
-        blit_pair(0xce48);
+        if (!direct_traffic) {
+            columns = 4;
+            rows = 22;
+            if (last_traffic && last_traffic != traffic) blit_pair(last_traffic);
+            if (traffic) blit_pair(traffic);
+        }
+        if (buffered) {
+            columns = 5;
+            rows = 24;
+            blit_pair(0xce48);
+        }
     }
     last_traffic = traffic;
     dashboard();
@@ -231,7 +255,6 @@ static void update(u8 clock) {
         if ((distance & 31) == 27) encounter();
         if (distance >= 640) result = FINISH;
     }
-    phase = distance;
 }
 
 void play(void) {
@@ -257,7 +280,7 @@ void play(void) {
         }
         for (u8 i = 0; i < 3; ++i) {
             sprite_index = NOTICE + (result - 1) * 3 + i;
-            draw_hud(0x8844 + ((u16)i * 1280));
+            draw_screen(0x8844 + ((u16)i * 1280));
         }
         while (v6_action_code & SHIFT) {}
         while (!(v6_action_code & SHIFT)) {}

@@ -1,6 +1,8 @@
-.global main, project_road, road, blit_pair, draw_actor, draw_hud
+.global main, project_road, road, blit_pair, draw_actor, draw_screen
 .global road_pixels, first_done, second_pixels, row_done, finish_blit, clear_planes
 .global bump_sound, coin_sound, kick_sound, hurt_sound
+.global prepare_player, beam_time, direct_count, player_window, clear_player
+.global clear_distant, traffic_count
 .include "common/v6_consts.asm"
 .include "common/v6_macros.asm"
 .include "os/v6_fdd_macros.asm"
@@ -46,14 +48,27 @@ load_resource:
             jnz load_resource
             CALL_RAM_DISK_FUNC(v6_gc_init_song, RAM_DISK_MUSIC, true)
             CALL_RAM_DISK_FUNC(v6_gc_start, RAM_DISK_MUSIC)
-            lxi h, sample_controls
+            lxi h, sync_timer
+            di
             shld controls_check_func_ptr
+            ei
             mvi a, RAM_DISK_S_BACKBUFF
             call copy_room
             lxi h, game_palette
             xra a
             call copy_palette_request_update
             jmp play
+
+; First controls IRQ only. PIT 2 counts 312 lines of 96 ticks, mode 2.
+sync_timer:
+            mvi a, 0xb4
+            out PORT_TIMER
+            xra a
+            out TIMER_PORT_CH2
+            mvi a, 0x75
+            out TIMER_PORT_CH2
+            lxi h, sample_controls
+            shld controls_check_func_ptr
 
 ; v6gel calls controls_check immediately before incrementing the IRQ clock.
 sample_controls:
@@ -170,8 +185,17 @@ copy_room:
             .endloop
 .endmacro
 
-; Only columns 14..19 on rows 72..95 need the player backbuffer.
-; Keep the stack source bank and BC intact across both mapping changes.
+; Latch PIT 2 and shift bit 7 of the low byte into the high byte.
+.macro READ_BEAM()
+            mvi a, 0x80
+            out PORT_TIMER
+            in TIMER_PORT_CH2
+            ral
+            in TIMER_PORT_CH2
+            ral
+.endmacro
+
+; Leave the old car visible until we can restore and composite it together.
 .macro ROAD_PLANE()
             ; The first POP immediately follows EI so IRQ repair has valid BC.
             mov m, c
@@ -183,14 +207,12 @@ copy_room:
             sui 72
             cpi 24
             jnc @plain
-            lda v6_ram_disk_mode
-            sta @restore + 1
-            ori WORK
-            RAM_DISK_ON_BANK()
-            ROAD_PAIRS(3)
-@restore:
-            mvi a, 0
-            RAM_DISK_ON_BANK()
+            pop b
+            pop b
+            pop b
+            mov a, h
+            adi 6
+            mov h, a
             jmp @right
 @plain:
             ROAD_PAIRS(3)
@@ -199,11 +221,24 @@ copy_room:
 .endmacro
 
 ; Only the two low planes need erasing; the road replaces the high planes.
+clear_player:
+            lxi h, 0xce48
+            CLEAR_PAIR(5, 24)
+            ret
+clear_distant:
+            lhld last_traffic
+            mov a, h
+            ora a
+            rz
+            mvi l, 114
+            CLEAR_PAIR(2, 16)
+            ret
 clear_planes:
             mvi a, WORK
             RAM_DISK_ON_BANK()
-            lxi h, 0xce48
-            CLEAR_PAIR(5, 24)
+            lda buffered
+            ora a
+            cnz clear_player
             lhld last_traffic
             mov a, h
             ora a
@@ -269,6 +304,20 @@ curve_step:
 
 road:
             call clear_planes
+            lda ready
+            ora a
+            jnz cache_ready
+            ; A result notice overwrites the road between races.
+            lxi h, row_cache
+            mvi b, 128
+reset_cache:
+            mov m, a
+            inx h
+            dcr b
+            jnz reset_cache
+cache_ready:
+            xra a
+            sta direct_traffic
             lda phase
             sta road_phase + 1
             lxi h, 0
@@ -285,6 +334,7 @@ road_row:
             ; Otherwise IRQ repair writes BC over the last template word.
             lxi sp, STACK_TEMP_ADDR
             sta row_base + 1
+            mvi b, 0
             ; Buffer the traffic band, write other road pixels directly.
             lda traffic_end
             cmp l
@@ -292,12 +342,58 @@ road_row:
             jz source_bank
             lda traffic_first
             cmp l
-            jz buffer_row
-            jnc source_bank
+            jc inside_band
+            jnz source_bank
+            mvi b, 128
+            jmp start_band
+inside_band:
+            mvi b, 128
+            lda direct_traffic
+            ora a
+            jnz source_bank
 buffer_row:
             lda source_bank + 1
             ori WORK
             jmp select_row
+; A distant vehicle occupies at most two columns. From the first covered
+; row to the horizon budget 10 units per road row plus 41 for IRQ and actors.
+; SP is parked, so latch inline rather than calling a timer subroutine.
+start_band:
+            cpi 114
+            jc buffer_row
+            lda ready
+            ora a
+            jz buffer_row
+            lda last_traffic + 1
+            ora a
+            jz check_band_time
+            lda last_traffic
+            cpi 114
+            jc buffer_row
+check_band_time:
+            mvi a, 130
+            sub l
+            add a
+            mov c, a
+            add a
+            add a
+            add c
+            ; Next horizon at ~110, with 234 units per frame.
+            sui 83
+            jnc band_limit
+            xra a
+band_limit:
+            mov c, a
+            READ_BEAM()
+            cpi 90
+            jnc buffer_row
+            cmp c
+            jc buffer_row
+            mvi a, 1
+            sta direct_traffic
+            lda traffic_count
+            inr a
+            sta traffic_count
 source_bank:
             mvi a, 0
 select_row:
@@ -319,6 +415,7 @@ road_phase:
             rrc
 row_base:
             ori 0
+            xra b
             mov h, a
             ldax d
             dcx d
@@ -337,21 +434,19 @@ byte_offset:
             cma
             adi 33
             mov l, a
-            ; The source address identifies both the shift and paint phase.
-            ; Never reuse a row that contained a sprite or the end banner.
+            ; Keep each source for the deferred window. Clear bit 15 on
+            ; traffic rows so the next frame must repaint the old footprint.
             lda road_y + 1
-            cpi 96
-            jc draw_row
-            sui 96
+            sui 66
             add a
             adi <row_cache
             mov c, a
             mvi a, >row_cache
             aci 0
             mov b, a
-            lda v6_ram_disk_mode
-            ani WORK
-            jnz invalidate_row
+            mov a, h
+            ora a
+            jp invalidate_row
             ldax b
             cmp h
             jnz cache_row
@@ -363,9 +458,11 @@ byte_offset:
             mov l, a
             jmp row_done
 invalidate_row:
-            xra a
             stax b
-            jmp draw_row
+            ori 128
+            mov h, a
+            inx b
+            jmp cache_offset
 cache_row:
             mov a, h
             stax b
@@ -415,6 +512,97 @@ row_done:
             lda row_base + 1
             sui 4
             jmp road_row
+
+; Player rows 160..183 scan at approximately 84..66 remaining units.
+; Leave a guard at both ends and budget 144 units for restore, draw and IRQ.
+prepare_player:
+            lda overlap
+            ora a
+            jnz buffered_player
+            READ_BEAM()
+            sta beam_time
+            cpi 60
+            jc direct_player
+            cpi 232
+            jc buffered_player
+            cpi 235
+            jnc buffered_player
+direct_player:
+            xra a
+            sta buffered
+            lxi h, direct_count
+            inr m
+            call player_window
+            jmp clear_player
+buffered_player:
+            mvi a, 1
+            sta buffered
+            mvi a, WORK
+            jmp player_window
+
+; A selects VRAM or WORK. Restore both high planes from the same road
+; templates as the outer columns, without staging a second copy in RAM.
+player_window:
+            sta window_mode + 1
+            ori RAM_DISK_S3
+            RAM_DISK_ON_BANK()
+            lxi h, 0
+            dad sp
+            shld restore_stack + 1
+            lxi d, row_cache + 12
+            mvi a, 72
+window_row:
+            sta window_y + 1
+            ldax d
+            ori 128
+            mov h, a
+            inx d
+            ldax d
+            inx d
+            adi 14
+            mov l, a
+            adi 64
+            sta window_second + 1
+            mov a, h
+            sta window_second + 2
+            di
+            sphl
+            ei
+            pop b
+window_y:
+            lxi h, 0x8e00
+            mov m, c
+            inr h
+            mov m, b
+            inr h
+            ROAD_PAIRS(2)
+            mov a, l
+window_second:
+            lxi h, 0
+            di
+            sphl
+            ei
+            pop b
+            mov l, a
+            mvi h, 0xae
+            mov m, c
+            inr h
+            mov m, b
+            inr h
+            ROAD_PAIRS(2)
+            inr l
+            mov a, l
+            cpi 96
+            jz finish_blit
+            cpi 82
+            jnz window_row
+            lxi sp, STACK_TEMP_ADDR
+window_mode:
+            mvi a, 0
+            ori RAM_DISK_S2
+            RAM_DISK_ON_BANK()
+            mvi a, 82
+            jmp window_row
 
 blit_pair:
             mvi a, RAM_DISK_S_BACKBUFF
@@ -491,12 +679,12 @@ plane_step:
 draw_actor:
             mvi a, WORK
             RAM_DISK_ON_BANK()
-            call draw_hud
+            call draw_screen
             RAM_DISK_OFF()
             ret
 
 ; Compiled columns use D for the row origin and B/C for solid bytes.
-draw_hud:
+draw_screen:
             xchg
             lda sprite_index
             add a
@@ -549,5 +737,8 @@ field_file:
             FDD_LOAD_PARAMS(near_name, RAM_DISK_S3, 0xc000, NEAR_LEN)
 
 .pack
-row_cache:  .storage (130 - 96) * 2
+beam_time: .storage 1
+direct_count: .storage 1
+traffic_count: .storage 1
+row_cache:  .storage 128
 .endpack

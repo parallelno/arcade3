@@ -41,22 +41,40 @@ speed reads 282 km/h. The horizon and dashboard begin at approximately
 49% and 74% of the image; the demo places them at rows 126 and 190 of 256.
 The car stays near the bottom center while the road moves beneath it.
 
-The pixel art, route and three-channel AY loop are generated locally.
+The build uses `src\skyline.png`, a 16-color crop of the supplied city
+reference, and `ref\Pixel Art Sports Car Turning Sprite Sheet.png`.
+The straight and left poses are filtered to sprite size; the right turn
+mirrors the left. Traffic uses two recolored versions of the straight pose.
+The grass and asphalt are solid colors. The AY loop is generated locally.
 This is a single sprint, not a frame-for-frame conversion. The skyline
 is static, with one approaching obstacle at a time and simplified impacts.
 Keyboard sampling and simulation use the nominal 50 Hz interrupt clock;
-the renderer runs independently, averaging 14.23 fps on the v6emul drive below.
+the renderer runs independently, averaging 15.61 fps on the v6emul drive below.
+
+Lane dashes and striped curbs advance together using fractional travel,
+at four paint steps per distance unit. Each step moves the foreground two
+scanlines. At 160 km/h that gives about 125 scanlines per second, or 3.9
+dash periods of 32 scanlines each. Each render advances at most seven of the sixteen
+steps in a period so the stripes keep moving forward even at turbo speed.
+This affects only the paint, not traffic, scoring or the race clock.
 
 `src\game.c` runs the race. `src\main.asm` loads the floppy and integrates
 the road centerline when steering position or curvature changes.
 Each scanline selects one of four two-pixel offsets
 and two paint phases. RAM-disk bank 0 holds distant rows, bank 1 is the
 backbuffer, and banks 2 and 3 hold closer rows. Bank 2 also holds music.
-The 8080 stack streams pairs of road bytes directly to VRAM except in
-the six-byte-wide player window and the visible traffic band. Those areas
-are composited offscreen to prevent flicker. Only old sprite footprints
-are cleared in the low planes. Unchanged rows above the player are skipped
-unless traffic covers them or has just moved away.
+The 8080 stack streams pairs of road bytes to VRAM. The renderer caches
+all 64 source addresses, invalidates traffic rows and defers the six-byte-wide
+player window until it can restore the background and draw the car together.
+Only old sprite footprints are cleared in the low planes.
+
+The first controls interrupt starts PIT channel 2 in mode 2, repeating every
+29,952 ticks (312 lines). Channels 0 and 1 remain available for effects.
+The renderer latches the remaining count in 128-tick units (256 CPU cycles)
+before starting the player window or a distant traffic band. When there is
+enough time before scanout it draws directly, without waiting. Otherwise it
+composites in bank 1 and copies the result. Nearby traffic stays buffered;
+when old or new traffic intersects the player band, both use the buffer.
 
 `src\race.py` defines the artwork and `src\assets.py` emits planar graphics,
 compiled four-plane sprites and compressed AY streams. Vehicle and dashboard
@@ -74,10 +92,23 @@ second and Right in the fourth. The cost table estimates CPU shares from
 the program counter at randomized cycle intervals. Interrupt time is
 counted separately from the interrupted work. Loading is excluded.
 
-The default four-plane build measured 341 renders in 1,200 refreshes:
-14.23 fps (211k cycles/render), up from 7.26 fps (413k cycles/render).
-The two-plane experiment reached 9.56 fps but lost vehicle colors.
-Drawing everything directly to VRAM caused visible car flicker. Compiled
+| Four-plane renderer | FPS | CPU cycles/render |
+| --- | ---: | ---: |
+| Original | 7.26 | 413,131 |
+| Partial row cache, buffered sprites | 14.23 | 210,806 |
+| Full row cache, deferred window, forced buffering | 16.40 | 182,913 |
+| Full row cache, deferred window, PIT scheduling, original stripe speed | 17.24 | 174,055 |
+| PIT scheduling with faster stripes | 15.48 | 193,760 |
+| Same cadence, twice the foreground displacement | 15.525 | 193,239 |
+| Updated skyline and sheet-based cars | 15.61 | 192,205 |
+
+Increasing stripe cadence changes more cached rows per render; stretching
+the pattern instead has little effect on cost. The default build completed
+374 renders in 1,200 refreshes, with 69 direct player draws and 25 direct
+traffic draws. These are emulator measurements,
+not hardware timing guarantees. The test compares 240 consecutive road
+scanouts with both cars stationary and checks that both direct paths ran.
+Drawing everything directly without timing caused visible car flicker. Compiled
 road fragments also cost more to select during steering than streaming
 the templates, so only sprites and dashboard graphics use baked code.
 

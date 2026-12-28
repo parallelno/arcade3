@@ -19,7 +19,7 @@ all: build/arcade.fdd build/arcade.map
 build:
 	"$(PYTHON)" -c "from pathlib import Path; Path('build').mkdir(exist_ok=True)"
 
-$(ASSETS) $(RAW) build/sprites.asm build/sprites.h &: src/assets.py src/race.py $(TOOLS)/zx0/salvador.exe | build
+$(ASSETS) $(RAW) build/sprites.asm build/sprites.h &: src/assets.py src/race.py src/skyline.png ref/Pixel\ Art\ Sports\ Car\ Turning\ Sprite\ Sheet.png $(TOOLS)/zx0/salvador.exe | build
 	"$(PYTHON)" src\assets.py
 
 build/v6.o: Makefile scripts/runtime.py $(ASM) $(ENGINE) | build

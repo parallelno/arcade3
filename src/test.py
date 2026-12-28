@@ -81,8 +81,9 @@ def check(sock, stream):
         centers = bytes(max(0, min(255, 128 + (offset + bend * (64 - z)) * z // 64))
                         for z in range(64))
         assert centers == memory(SYMBOLS["centers"], 64), state()
+        phase = value("phase")
         for z, mid in enumerate(centers):
-            mark = (paint[z] - distance) & 8
+            mark = (paint[z] - phase) & 8
             row = templates[z * 8 + (mark >> 1) + ((mid & 6) >> 1)]
             image.paste(row, ((mid & 248) - 256, 126 + z))
 
@@ -129,6 +130,18 @@ def check(sock, stream):
         verify_screen()
         run(10 - elapsed)
 
+    def track_stripes(refreshes):
+        phase = value("phase")
+        advance = 0
+        for _ in range(refreshes):
+            run(1)
+            current = value("phase")
+            step = (current - phase) % 256
+            assert step < 8, ("ambiguous or reversed stripe motion", step, state())
+            advance += step
+            phase = current
+        return advance
+
     request(2)
     key(0x70, True)
     key(0x71, True)
@@ -164,16 +177,17 @@ def check(sock, stream):
     for _ in range(120):
         run(1)
         assert screen_image().crop((112, 160, 152, 184)).tobytes() == parked, "car flicker"
-    verify_screen()
+    check_render()
     start = value("render_id")
     clock = value("game_updates_required")
     key(UP, True)
-    run(200)
+    advance = track_stripes(200)
     capture("launch")
     assert (value("render_id") - start) % 256 >= 40
     interrupts = (value("game_updates_required") - clock) % 256
     assert interrupts >= 190, interrupts
     assert value("damage") == 7 and value("distance") >= 27
+    assert abs(advance - 4 * value("distance")) <= 8, (advance, state())
     key(SPACE, True)
     run(15)
     key(SPACE, False)
@@ -186,7 +200,10 @@ def check(sock, stream):
     run(36)
     key(RIGHT, False)
     capture("bend")
-    run(48)
+    start = value("render_id")
+    advance = track_stripes(48)
+    renders = (value("render_id") - start) % 256
+    assert renders and advance >= 6 * renders, (advance, renders, state())
     assert value("position") > 128 and value("passes")
     key(UP, False)
     key(DOWN, True)
@@ -236,6 +253,34 @@ def check(sock, stream):
         recent = memory(0x78000 + reg * 256 + 16, 32)
         start = reg * 512 + 16
         assert recent == source[start:start + 32], f"AY register {reg}"
+
+    # Stop with a distant car in view. Inspect actual scanout, not just
+    # completed VRAM, across both direct and buffered presentations.
+    for code in (UP, LEFT, RIGHT):
+        key(code, False)
+    key(SPACE, True)
+    run(30)
+    key(SPACE, False)
+    key(UP, True)
+    run(80)
+    key(UP, False)
+    key(DOWN, True)
+    run(80)
+    key(DOWN, False)
+    assert not value("speed") and value("traffic_first") >= 114, state()
+    check_render()
+    road_box = (0, 126, 256, 190)
+    stationary = screen_image().crop(road_box).tobytes()
+    player_start = value("direct_count")
+    traffic_start = value("traffic_count")
+    phases = set()
+    for _ in range(240):
+        run(1)
+        phases.add(value("beam_time"))
+        assert screen_image().crop(road_box).tobytes() == stationary, "beam crossed a sprite"
+    assert max(phases) <= 234 and any(60 <= t < 232 for t in phases), phases
+    assert value("direct_count") != player_start, "player never drawn directly"
+    assert value("traffic_count") != traffic_start, "traffic never drawn directly"
 
 
 with socket.socket() as reservation:

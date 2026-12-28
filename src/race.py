@@ -1,12 +1,13 @@
-"""Original pixel art for the coast road, dashboard and vehicles."""
-from random import Random
+"""Vector artwork for the skyline, road, dashboard and vehicles."""
+from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-COLORS = [(65, 218, 68), (0, 0, 0), (37, 73, 85), (35, 36, 85),
-          (220, 35, 0), (60, 180, 255), (145, 218, 255), (255, 180, 0),
-          (185, 185, 255), (110, 110, 170), (37, 73, 255), (218, 218, 255),
-          (255, 255, 255), (0, 145, 85), (36, 109, 170), (255, 73, 0)]
+COLORS = [(73, 182, 0), (0, 0, 0), (0, 73, 85), (36, 36, 85),
+          (219, 36, 0), (36, 73, 255), (146, 182, 255), (146, 219, 170),
+          (109, 109, 170), (182, 182, 170), (36, 109, 255), (219, 219, 255),
+          (255, 255, 255), (36, 146, 85), (73, 146, 255), (255, 73, 0)]
+SRC = Path(__file__).parent
 FONT = dict(zip("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", (
     "75557", "26227", "71747", "71717", "55711", "74717", "74757", "71122", "75757", "75717",
     "25755", "65656", "74447", "65556", "74647", "74644", "74557", "55755", "72227", "11157",
@@ -32,43 +33,22 @@ def road_rows():
             for shift in (0, 2, 4, 6):
                 row = Image.new("L", (512, 1))
                 mid = 256 + shift
-                edge = 2 + z // 5
+                edge = 1 + z // 5
                 row.paste(4 if marked else 12, (mid - half - edge, 0, mid + half + edge, 1))
                 row.paste(8, (mid - half, 0, mid + half, 1))
                 if marked:
+                    width = 1 + z // 11
                     for x in (mid - half // 3, mid + half // 3):
-                        row.paste(12, (x, 0, x + 1 + z // 13, 1))
+                        row.paste(12, (x - width // 2, 0, x - width // 2 + width, 1))
                 yield row
 
 
 def panorama():
-    im = Image.new("L", (256, 256), 5)
+    im = Image.new("L", (256, 256), 1)
+    with Image.open(SRC / "skyline.png") as sky:
+        im.paste(Image.frombytes("L", sky.size, sky.tobytes()), (0, 0))
     d = ImageDraw.Draw(im)
-    rng = Random(63)
-    for x, y, w in [(0, 43, 47), (14, 74, 36), (58, 39, 107), (76, 57, 42),
-                    (111, 58, 78), (195, 32, 66), (222, 54, 44), (168, 75, 29)]:
-        for i in range(w):
-            h = int((1 - abs(2 * i / w - 1)) * (4 + (i // 9) % 3 * 2)) + rng.randrange(3)
-            d.line((x + i, y - h, x + i, y + rng.randrange(4)), 6)
-            if h > 2:
-                d.line((x + i, y - h, x + i, y - h // 2), 12)
-    for layer in range(2):
-        x = -4
-        while x < 256:
-            w = rng.randint(11, 24)
-            y = rng.randint(79, 103) + 10 * layer
-            face = rng.choice([8, 12, 9]) if layer else 12
-            d.rectangle((x, y, x + w, 125), face)
-            d.rectangle((x + w - 4, y + 2, x + w, 125), 1 if layer else 11)
-            for j in range(y + 3, 125, 4):
-                for i in range(x + 2, x + w - 5, 4):
-                    d.rectangle((i, j, i + 1, j + 1), 1 if layer else 6)
-            x += w + rng.randrange(1, 6)
-    d.rectangle((114, 119, 141, 125), 14)
-    for x in range(116, 140, 5):
-        d.rectangle((x, 122, x + 2, 125), 1)
     d.rectangle((0, 126, 255, 189), 0)
-    d.rectangle((0, 190, 255, 255), 1)
     for x, label in [(8, "TURBO"), (112, "SPEED"), (176, "DISTANCE")]:
         text(im, x, 194, label)
     for x, label in [(8, "SCORE"), (112, "TIME"), (184, "DAMAGE")]:
@@ -84,34 +64,56 @@ def panorama():
     return im
 
 
-def coupe(body, turn=0, flame=False):
+def coupe(sheet, turning):
+    box = (488, 225, 845, 422) if turning else (926, 226, 1250, 421)
+    source = sheet.crop(box).resize((40, 22), Image.Resampling.LANCZOS)
     im = Image.new("L", (40, 24), 16)
+    for y in range(22):
+        for x in range(40):
+            r, g, b, a = source.getpixel((x, y))
+            if a < 128:
+                continue
+            if r > g * 1.5 and r > 90:
+                color = 15 if g > 55 else 4
+            elif max(r, g, b) - min(r, g, b) < 32 and r > 65:
+                color = 11 if r > 130 else 9
+            elif g > r + 12 and g >= b - 8:
+                color = 7 if g >= 131 else 13 if g >= 77 else 2
+            else:
+                color = 1 if b < 48 else 3 if b < 80 else 8
+            im.putpixel((x, y), color)
+    # Restore details smaller than a pixel after filtering the source sheet.
     d = ImageDraw.Draw(im)
-    d.ellipse((1, 18, 38, 22), 9)
-    for x in [3, 30]:
-        d.rectangle((x, 12, x + 6, 22), 1)
-    d.polygon([(0, 18), (1, 10), (7, 6), (12 + turn, 1), (27 + turn, 1),
-               (33, 6), (38, 10), (39, 18), (35, 21), (4, 21)], 1)
-    d.polygon([(2, 16), (3, 10), (9, 6), (12 + turn, 2), (27 + turn, 2),
-               (31, 6), (36, 10), (37, 16), (34, 19), (5, 19)], body)
-    d.polygon([(9 + turn, 8), (13 + turn, 3), (26 + turn, 3), (30 + turn, 8)], 1)
-    d.line((11 + turn, 7, 26 + turn, 7), 3)
-    d.line((13 + turn, 1, 26 + turn, 1), 14)
-    d.rectangle((13, 17, 26, 20), 1)
-    d.rectangle((15, 18, 24, 19), 3)
-    for x in range(14, 27, 3):
-        d.point((x, 13), 1)
-    for x in (4, 29):
-        d.rectangle((x, 11, x + 6, 13), 4)
-        d.line((x, 11, x + 5, 11), 15)
-        d.line((x, 9, x + 6, 9), 14)
-        if flame:
-            d.polygon([(x, 19), (x + 4, 23), (x + 6, 19)], 7)
+    for x in ((12, 33) if turning else (4, 29)):
+        d.line((x, 9, x + 6, 9), 15)
+        d.line((x + 1, 9, x + 2, 9), 12)
+        d.line((x, 10, x + 6, 10), 4)
+    for x in ((13, 33) if turning else (7, 29)):
+        for dx in (0, 3):
+            d.line((x + dx, 17, x + dx + 1, 17), 9)
+            d.point((x + dx, 18), 1)
+    return im
+
+
+def boost(car, turning):
+    im = car.copy()
+    d = ImageDraw.Draw(im)
+    for x in ((15, 34) if turning else (9, 31)):
+        d.polygon([(x - 2, 18), (x + 2, 18), (x, 23)], 15)
+        d.line((x, 18, x, 20), 12)
     return im
 
 
 def artwork():
-    groups = {"CAR": [coupe(2, t, f) for f in (False, True) for t in (0, -3, 3)]}
+    with Image.open(SRC.parent / "ref" / "Pixel Art Sports Car Turning Sprite Sheet.png") as sheet:
+        straight, left = coupe(sheet, False), coupe(sheet, True)
+    cars = []
+    for front, turn in [(straight, left), (boost(straight, False), boost(left, True))]:
+        cars.extend([front, turn, turn.transpose(Image.Transpose.FLIP_LEFT_RIGHT)])
+    groups = {"CAR": cars}
+    # Body colors differ only in bit 0 so both liveries share three compiled planes.
+    blue = straight.point(lambda p: {2: 5, 13: 14, 7: 11}.get(p, p))
+    red = straight.point(lambda p: {2: 4, 13: 15, 7: 11}.get(p, p))
     drum = Image.new("L", (32, 24), 16)
     d = ImageDraw.Draw(drum)
     d.rectangle((9, 1, 22, 23), 9, 1)
@@ -119,7 +121,7 @@ def artwork():
     for y in (2, 9, 17):
         d.rectangle((9, y, 22, y + 2), 1)
     groups["TRAFFIC"] = [obj.resize((w, h), Image.Resampling.NEAREST)
-                         for obj in (coupe(10), coupe(4), drum)
+                         for obj in (blue, red, drum)
                          for w, h in [(8, 6), (16, 10), (24, 16), (32, 22)]]
     groups["DIGIT"] = []
     for n in range(10):
