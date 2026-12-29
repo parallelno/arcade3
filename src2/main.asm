@@ -12,11 +12,18 @@ waits:      .word 0
 ticks:      .byte 0
 shown_writes: .word 0
 ; Fixed entry and state addresses used by the eight generated row loops.
-            jmp changed_row
+.if AUDIT
+            jmp count_stores
+.endif
+.if AUDIT == 0
+            push b
+            ret
+            nop
+.endif
 phase:      .byte 0
 previous:
             .loop 64
-                .byte 64
+                .byte 128
             .endloop
 .if previous != 0x115
             .error "row loop ABI moved"
@@ -31,6 +38,7 @@ ceiling:    .byte 130
 hill_step:  .byte 0
 next_scroll: .byte 0
 next_ceiling: .byte 130
+shown_player: .byte 255
 
 start:
             di
@@ -175,36 +183,44 @@ project:
             sta writes + 1
 .endif
             xchg
-            lxi h, 0x8000
-            mvi a, 32
-            out 0x10
-            call 0xa800
-            mvi a, 33
-            out 0x10
-            call 0xa800
-            mvi a, 34
-            out 0x10
-            call 0xa800
-            mvi a, 35
-            out 0x10
-            call 0xa800
-            xra a
-            out 0x10
-            mvi a, 32
-            out 0x11
-            call 0xa800
-            mvi a, 33
-            out 0x11
-            call 0xa800
-            mvi a, 34
-            out 0x11
-            call 0xa800
-            mvi a, 35
-            out 0x11
-            call 0xa800
-            xra a
-            out 0x11
+            ; Use the post-beam window for both overlays. The road
+            ; banks can then run continuously while the beam crosses them.
+            push b
+            push d
             call draw_cars
+            lxi h, 0x8000
+            pop d
+            pop b
+            mvi a, 32
+            out 0x10
+            call 0xa800
+            mvi a, 33
+            out 0x10
+            call 0xa800
+            mvi a, 34
+            out 0x10
+            call 0xa800
+            mvi a, 35
+            out 0x10
+            call 0xa800
+            xra a
+            out 0x10
+            mvi a, 32
+            out 0x11
+            call 0xa800
+            mvi a, 33
+            out 0x11
+            call 0xa800
+            mvi a, 34
+            out 0x11
+            call 0xa800
+            mvi a, 35
+            out 0x11
+            call 0xa800
+            xra a
+            out 0x11
+            lda player
+            sta shown_player
             lhld offset
             shld shown_x
             lda phase
@@ -220,64 +236,19 @@ project:
             shld renders
             jmp road_idle
 
-changed_row:
-            push b
-            push d
-            mov c, m
-            mov m, a
-            rlc
-            mov d, a
-            ani 254
-            mov b, a
-            mov a, c
-            rlc
-            sub b
-            adi 6
-            add a
-            mov c, a
-            mov a, d
-            rrc
-            rrc
-            rrc
-            ani 224
-            ora c
-            mov b, a
-            mov a, l
-            sui <previous
-            mov e, a
-            ani 7
-            ori 160
-            mov h, a
-            mov l, b
-            mov c, m
-            inx h
-            mov b, m
-            mov a, e
-            cma
-            adi 130
-            mov l, a
-            mov a, d
-            rrc
-            rrc
-            rrc
-            ani 31
-            mov d, a
-            call dispatch
 .if AUDIT
+count_stores:
+            call dispatch
             lhld writes
             dad b
             shld writes
-.endif
-            pop d
-            pop b
             ret
 
 dispatch:
             push b
-.if AUDIT
             lxi b, 0
-.endif
             ret
+.endif
 
 select_bank:
             ; Eight rows per $a000..$dfff code page, four pages per disk.
@@ -302,6 +273,8 @@ second_disk:
 ; Map only $8000..$9fff for the car routines. The road remains on display
 ; while ordinary writes reach the two now-unmapped overlay planes.
 draw_cars:
+            mvi a, 64
+            out 0x10
             lda hill_step
             add a
             mov e, a
@@ -320,18 +293,64 @@ draw_cars:
             mov b, a
             ani 124
             rrc
-            rrc
             mov e, a
-            mvi d, 0
-            lxi h, depths
-            dad d
-            mov e, m
-            lxi h, previous
-            dad d
-            mov a, m
-            add a
-            mov c, a
+            ; The driver bank has one 64-byte curvature row per bend.
+            ; Add 4 * offset * depth using six binary digits of depth.
+            lda bend
+            adi 4
+            mov l, a
+            mvi h, 0
+            .loop 6
+                dad h
+            .endloop
+            mov a, l
+            ora e
+            mov l, a
+            mov a, h
+            adi 129
+            mov h, a
+            mov c, m
+            inr l
+            mov d, m
             mov a, e
+            rrc
+            adi 64
+            mov l, a
+            mvi h, 0x80
+            mov a, m
+            sta traffic_depth
+            push b
+            mov b, d
+            add a
+            add a
+            push psw
+            lda offset
+            mov e, a
+            ral
+            sbb a
+            mov d, a
+            pop psw
+            lxi h, 0
+            push b
+            mvi b, 6
+multiply_depth:
+            dad h
+            add a
+            jnc skip_offset
+            dad d
+skip_offset:
+            dcr b
+            jnz multiply_depth
+            pop b
+            dad h
+            dad h
+            dad b
+            pop b
+            mov a, h
+            ani 254
+            mov c, a
+            lda traffic_depth
+            mov e, a
             rrc
             rrc
             ani 63
@@ -378,13 +397,30 @@ sized:
             sub e
             mov l, a
             shld next_traffic
+await_band:
+            ; Projection is ready. Start VRAM writes behind the lowest
+            ; car row, even on frames with no changes to the overlay.
+            mvi a, 0x80
+            out 8
+            in 9
+            ral
+            in 9
+            ral
+            cpi 48
+            jc commit_cars
+            lhld waits
+            inx h
+            shld waits
+            jmp await_band
+commit_cars:
+            lhld next_traffic
             xchg
             lhld traffic
             lda next_scroll
             mov c, a
             lda scroll
             cmp c
-            jnz scroll_change
+            jnz repaint
             lda next_player
             mov c, a
             lda player
@@ -400,7 +436,7 @@ sized:
             jnz moved_car
             mov a, l
             cmp e
-            rz
+            jz cars_done
 moved_car:
             call intersects
             jc repaint
@@ -409,7 +445,6 @@ moved_car:
             jc repaint
             mvi a, 0
             sta redraw_player
-            mvi c, 150
             jmp protected
 intersects:
             mov a, h
@@ -425,15 +460,7 @@ separate:
 repaint:
             mvi a, 1
             sta redraw_player
-            mvi c, 202
-            jmp protected
-scroll_change:
-            ; Commit before the display latches port 3, or after the cars pass.
-            mvi a, 1
-            sta redraw_player
-            mvi c, 218
 protected:
-            call safe
             lda scroll
             mov b, a
             mvi a, 72
@@ -443,8 +470,6 @@ protected:
             sta scroll
             cma
             out 3
-            mvi a, 64
-            out 0x10
             lhld traffic
             mov a, h
             ora a
@@ -575,24 +600,6 @@ hide_rows:
             sta ceiling
             ret
 
-; PIT 2 in 128-tick units. Include the five-row scroll excursion and
-; extra time for clipping, crest updates and an overlapping player.
-safe:
-            mvi a, 0x80
-            out 8
-            in 9
-            ral
-            in 9
-            ral
-            cpi 50
-            rc
-            cmp c
-            rnc
-            lhld waits
-            inx h
-            shld waits
-            jmp safe
-
 irq:
             push psw
             push b
@@ -716,9 +723,8 @@ palette:    .byte 42,14,255,255,15,15,0,0,155,255,255,255,15,15,0,0
 bends:      .byte 0,1,2,3,4,3,2,1,0,-1,-2,-3,-4,-3,-2,-1
 offset:     .byte 0
 bend:       .byte 0
-depths:     .byte 4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19
-            .byte 21,24,26,28,30,32,34,36,38,40,42,45,48,51,54,57
 next_traffic: .word 0
+traffic_depth: .byte 0
 next_pose:  .byte 0
 next_player: .byte 0
 redraw_player: .byte 0

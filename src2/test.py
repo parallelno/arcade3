@@ -21,7 +21,7 @@ TOOLS = Path("tools/local")
 LEFT, UP, RIGHT, DOWN = range(0x25, 0x29)
 
 
-def profile(request, key, state):
+def profile(request, key, state, screen):
     listing = (BUILD / "road.lst").read_text()
 
     def address(label):
@@ -29,15 +29,20 @@ def profile(request, key, state):
         assert match, label
         return int(match[1], 16)
 
-    idle, frame, cars, safe, irq = map(address, ("road_idle", "frame", "draw_cars", "safe", "irq"))
+    idle, frame, cars, wait, commit, irq = map(
+        address, ("road_idle", "frame", "draw_cars", "await_band", "commit_cars", "irq"))
     rng = random.Random(8080)
     samples = waiting = polling = elapsed = last = 0
     start = previous = state()[0]
     intervals = []
     turns = []
     active = []
-    began = None
+    began = last_pass = None
+    pass_gaps = []
     drivers = interrupts = road = stores = 0
+    repeated = missed = 0
+    last_image = screen().tobytes()
+    last_count = start
     for i, direction in enumerate((LEFT, RIGHT) * 3):
         key(direction, True)
         refresh = 0
@@ -49,14 +54,22 @@ def profile(request, key, state):
             samples += 1
             pc = result["pc"]
             polling += idle <= pc < frame
-            waiting += safe <= pc < irq
-            drivers += cars <= pc < safe or 0x8000 <= pc < 0xa000
+            waiting += wait <= pc < commit
+            drivers += cars <= pc < wait or commit <= pc < irq or 0x8000 <= pc < 0xa000
             interrupts += irq <= pc < 0x2000 or pc < 0x100
             road += 0xa000 <= pc < 0xe000
             stores += 0x2000 <= pc < 0x8000
-            if began is None and (frame <= pc < irq or pc >= 0x2000):
+            if began is None and (commit <= pc < irq or pc >= 0x2000):
                 began = elapsed
+                if last_pass is not None:
+                    pass_gaps.append(began - last_pass)
+                last_pass = began
             current = state()[0]
+            if result["frames"]:
+                image = screen().tobytes()
+                repeated += image == last_image
+                missed += current == last_count
+                last_image, last_count = image, current
             if current != previous:
                 assert current == previous + 1
                 if last:
@@ -70,12 +83,16 @@ def profile(request, key, state):
                 previous = current
         key(direction, False)
     print(f"{(previous - start) * 3_000_000 / elapsed:.3f} fps; {samples} PC samples: "
-          f"idle {polling / samples:.1%}, beam guard {waiting / samples:.1%}")
+          f"idle {polling / samples:.1%}, raster alignment {waiting / samples:.1%}")
     print(f"Road banks {road / samples:.1%}, stores {stores / samples:.1%}, "
           f"cars/crest {drivers / samples:.1%}, IRQ {interrupts / samples:.1%}")
-    print(f"Longest sampled render including waits: {max(active)} cycles")
+    print(f"Sampled VRAM pass: longest {max(active)} cycles, "
+          f"start intervals {min(pass_gaps)}..{max(pass_gaps)} cycles")
+    print(f"Of 1200 refreshes: {missed} without a completion, {repeated} identical scanouts")
     print(f"Completion intervals (cycles, sampled): worst {max(intervals)}, "
           f"steering worst {max(turns)}, steering p95 {sorted(turns)[int(len(turns)*.95)]}")
+    if not AUDIT:
+        assert previous - start == 1200 and not missed and not repeated
 
 
 def check(sock, stream):
@@ -154,7 +171,7 @@ def check(sock, stream):
         _, _, _, _, offset, bend, phase, _, _ = state()
         t, scroll, limit = struct.unpack("<BbB", memory(0x15a, 3))
         assert (scroll, 130 - limit) == hill(t), (t, scroll, limit)
-        layer = overlay(offset, bend, phase, memory(0x155, 1)[0], t).tobytes()
+        layer = overlay(offset, bend, phase, memory(0x160, 1)[0], t).tobytes()
         vram = memory(0x8000, 32768)
         if previous is not None and AUDIT:
             assert state()[0] == previous[0] + 1
@@ -208,7 +225,7 @@ def check(sock, stream):
     assert state()[1] == 112, state()
     run(1)
     if "--profile" in sys.argv:
-        profile(request, key, state)
+        profile(request, key, state, screen)
         return
     start = state()[0]
     cycles = 0
@@ -223,10 +240,10 @@ def check(sock, stream):
         key(direction, False)
         assert state()[2] == (40 if direction == LEFT else -40), state()
     count = state()[0] - start
+    assert state()[7], "post-beam window never exercised"
     if not AUDIT:
         print(f"{count} renders / {cycles} cycles = {count * 3_000_000 / cycles:.3f} fps, "
               f"{cycles / count:.0f} cycles/render; steering {steering * 3_000_000 / (440 * 59904):.3f} fps")
-    assert state()[7], "beam guard never fired"
     previous_frame = verify()
     for _ in range(16):
         previous_frame = verify(previous_frame)
@@ -247,7 +264,7 @@ def check(sock, stream):
             current = state()
             if current[0] != previous:
                 t = memory(0x15a, 1)[0]
-                layer = overlay(*current[4:7], memory(0x155, 1)[0], t)
+                layer = overlay(*current[4:7], memory(0x160, 1)[0], t)
                 displayed = Image.new("L", (256, 74), 3)
                 displayed.paste(layer, (0, 5 - hill(t)[0]))
                 poses.append(displayed.tobytes())

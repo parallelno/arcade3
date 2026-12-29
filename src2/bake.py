@@ -86,12 +86,23 @@ def bank_code(entries, addresses, bank):
             code.extend([label + ":", f"    {op} {addresses[piece]}"])
     # HL = center, DE = slope, BC = slope increment. The phase subtraction
     # is reversed so bit 3 of phase + 7 - paint is the desired marking bit.
-    rows = []
+    rows = ["    jmp project_rows", ".align 256", "directory_bias:"]
+    # Add twice the old key to get the directory byte offset for this
+    # alignment, paint bit and signed displacement (biased by three).
+    for key in range(256):
+        rows.append(f"    .byte {((key & 7) * 32 + 12 - 2 * (key & 254)) & 255}")
+    rows.append("project_rows:")
     for z in range(bank * 8, bank * 8 + 8):
         rows.extend(["    lda 0x114", f"    adi {(7 - PAINT[z]) & 255}",
                      "    rrc", "    rrc", "    rrc", "    rrc", "    mov a, h", "    rar",
-                     "    push h", f"    lxi h, {0x115 + z}", "    cmp m", "    cnz 0x111",
-                     "    pop h", "    dad d", "    xchg", "    dad b", "    xchg"])
+                     "    rlc", "    push h", f"    lxi h, {0x115 + z}", "    cmp m",
+                     f"    jz same_{z}", "    push b", "    push d", "    mov c, m",
+                     "    mov m, a", "    mov l, a", "    mvi h, >directory_bias",
+                     "    rrc", "    rrc", "    rrc", "    ani 31", "    mov d, a",
+                     "    mov a, m", "    add c", "    add c", "    mov l, a",
+                     f"    mvi h, {160 + z % 8}", "    mov c, m", "    inr l", "    mov b, m",
+                     f"    mvi l, {129 - z}", "    call 0x111", "    pop d", "    pop b",
+                     f"same_{z}:", "    pop h", "    dad d", "    xchg", "    dad b", "    xchg"])
     return [".org 0xa000", *("    .word " + tails.get(seq, "0") for seq in entries),
             *rows, "    ret", *code]
 
@@ -115,6 +126,11 @@ def car_code():
     partial = [car.crop((0, 0, car.width, h)) for car in sprites[3:5] for h in range(1, car.height)]
     frames = sprites + sprites[3:] + partial
     code = [".org 0x8000", "    .word " + ", ".join(f"car_{i}" for i in range(len(frames)))]
+    depths = [*range(4, 20), 21, *range(24, 43, 2), 45, 48, 51, 54, 57]
+    code.extend([".align 64", "    .byte " + ", ".join(map(str, depths)), ".align 256"])
+    for bend in range(-4, 5):
+        code.append("    .word " + ", ".join(str(0x8000 + bend * z * (65 - z) // 2)
+                                            for z in depths))
     for index, sprite in enumerate(frames):
         code.append(f"car_{index}:")
         for plane, bit in enumerate((2, 1)):
