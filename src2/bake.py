@@ -3,15 +3,40 @@ import math
 import struct
 import subprocess
 import sys
+from collections import Counter
+from itertools import combinations
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from PIL import Image
-from race import PAINT, SRC, coupe, road_rows
+from PIL import Image, ImageDraw
+from race import PAINT, SRC, coupe
 
 AUDIT = "--audit" in sys.argv
 OUT = Path("build/audit" if AUDIT else "build")
 ASM = Path("tools/local/v6asm/target/release/v6asm.exe")
+
+
+def lanes(t, y):
+    # The start of each merge travels from the horizon to the foreground.
+    return (4, 3, 2, 3)[((t - 16 - y // 4) % 128) // 32]
+
+
+def road_rows(count):
+    for z in range(64):
+        half = round((12 + z * 2) * (count + 2) / 5)
+        edge = 1 + z // 5
+        width = 1 + z // 11
+        for marked in (False, True):
+            for shift in range(0, 8, 2):
+                mid = 256 + shift
+                row = Image.new("L", (512, 1))
+                row.paste(4 if marked else 12, (mid-half-edge, 0, mid+half+edge, 1))
+                row.paste(8, (mid-half, 0, mid+half, 1))
+                if marked:
+                    for i in range(1, count):
+                        x = mid + round((2*i-count) * half / count) - width // 2
+                        row.paste(12, (x, 0, x+width, 1))
+                yield row
 
 
 def assemble(name, lines):
@@ -40,7 +65,7 @@ def transition(planes, pose, delta, old_mark, old_planes=None):
 
 
 def store_code(piece):
-    # Only the narrow distant rows can move outside center columns 10..21.
+    # Rows near the screen edges need column clipping.
     column, *values = piece
     code = ["    mov a, d", f"    adi {96 + column}", "    mov h, a"]
     for i, value in enumerate(values):
@@ -72,26 +97,43 @@ def store_code(piece):
 
 
 def bank_code(entries, addresses, bank):
-    # Reuse common endings by jumping into already emitted call sequences.
-    code, tails = [], {}
-    for sequence in sorted(set(entries) - {()}, key=lambda seq: (-len(seq), seq)):
-        for i, piece in enumerate(sequence):
-            tail = sequence[i:]
-            if tail in tails:
-                if i:
-                    code.append("    jmp " + tails[tail])
+    # Stores in a row have disjoint destinations. Factor frequent pairs
+    # into shared subroutines even when the stores were not adjacent.
+    code, targets = [], dict(addresses)
+    sequences = dict.fromkeys(entries)
+    chains = list(sequences)
+    while True:
+        counts = Counter(pair for s in chains for pair in combinations(s, 2))
+        pair, uses = counts.most_common(1)[0]
+        if uses < 3:
+            pair = next((s for s in chains if len(s) == 2 and counts[s] == 2), None)
+            if pair is None:
                 break
-            label = f"t{len(tails)}"
-            tails[tail] = label
-            op = "jmp" if len(tail) == 1 else "call"
-            code.extend([label + ":", f"    {op} {addresses[piece]}"])
+        token = len(code)
+        targets[token] = f"pair{token}"
+        a, b = pair
+        code.extend([f"pair{token}:", f"    call {targets[a]}", f"    jmp {targets[b]}"])
+        chains = [(token,) + tuple(p for p in s if p not in pair) if a in s and b in s else s
+                  for s in chains]
+    # Use the gap before the page-aligned bias table for 42 call/jump pairs.
+    prefix, code = code[:126], code[126:]
+    labels = {(): "no_changes"}
+    code.append("no_changes: ret")
+    for i, (seq, chain) in enumerate(zip(sequences, chains)):
+        if len(chain) == 1:
+            labels[seq] = str(targets[chain[0]])
+        elif chain:
+            labels[seq] = f"t{i}"
+            code.append(f"t{i}:")
+            code.extend(f"    call {targets[p]}" for p in chain[:-1])
+            code.append(f"    jmp {targets[chain[-1]]}")
     # HL = center, DE = slope, BC = slope increment. Shift the phase once
     # per frame so bit 3 of phase + 7 - paint rotates straight into carry.
-    rows = ["    jmp project_rows", ".align 256", "directory_bias:"]
+    rows = ["    jmp project_rows", *prefix, ".align 256", "directory_bias:"]
     # Add twice the old key to get the directory byte offset for this
-    # alignment, paint bit and signed displacement (biased by three).
+    # alignment, paint bit and signed displacement (biased by one).
     for key in range(256):
-        rows.append(f"    .byte {((key & 7) * 32 + 12 - 2 * (key & 254)) & 255}")
+        rows.append(f"    .byte {((key & 7) * 12 + 4 - 2 * (key & 254)) & 255}")
     rows.append("project_rows:")
     for z in range(bank * 8, bank * 8 + 8):
         key = ["    lda 0x165", f"    adi {((7 - PAINT[z]) & 15) << 4}",
@@ -113,24 +155,31 @@ def bank_code(entries, addresses, bank):
         else:
             rows.extend([*key, f"    lxi h, {0x115 + z}", "    cmp m", f"    jz same_{z}"])
         rows.extend(["    push b", "    push d", "    mov c, m",
-                     "    mov m, a"])
+                     "    mov m, a", "    inr h", "    mov b, m", "    inr c", "    dcr c",
+                     f"    jz refresh_{z}"])
         if z < 40:
             rows.extend(["    mov e, l"])
         rows.extend(["    mov l, a", "    mvi h, >directory_bias",
                      "    rrc", "    rrc", "    rrc", "    ani 31", "    mov d, a",
-                     "    mov a, m", "    add c", "    add c", "    mov l, a",
-                     f"    mvi h, {160 + z % 8}", "    mov c, m", "    inr l", "    mov b, m"])
+                     "    mov a, m", "    add c", "    add c", "    add b",
+                     f"    mvi h, {160 + z % 8}", f"    jnc base_{z}", "    inr h", f"base_{z}:",
+                     f"    adi {32*(z%8)}", f"    jnc page_{z}", "    inr h", f"page_{z}:",
+                     "    mov l, a", "    mov c, m", "    inr l", "    mov b, m"])
         if z < 40:
             rows.extend(["    mvi a, 150", "    sub e", "    mov l, a"])
         else:
             rows.append(f"    mvi l, {129 - z}")
         rows.extend(["    call 0x111", "    pop d", "    pop b"])
         if z < 40:
-            rows.extend(["    ret", f"morph_{z}:", f"    mvi m, {z}", f"    jc deeper_{z}",
-                         "    pop psw", "    push b", f"    mvi b, {z + 128}", "    jmp 0x1b6",
-                         f"deeper_{z}:", "    pop psw", "    push b", f"    mvi b, {z}", "    jmp 0x1b6"])
+            rows.extend(["    ret", f"morph_{z}:", f"    mvi m, {z}", "    mov a, l",
+                         "    sui 121", "    mov l, a", "    pop psw", "    push b", "    push d",
+                         "    mov m, a", "    inr h", "    mov b, m"])
+        else:
+            rows.append(f"    jmp same_{z}")
+        rows.extend([f"refresh_{z}:", f"    mvi c, {z}", "    call 0x1b6", "    pop d", "    pop b",
+                     "    ret" if z < 40 else f"    jmp same_{z}"])
         rows.extend([f"same_{z}:", "    pop h", "    dad d", "    xchg", "    dad b", "    xchg"])
-    return [".org 0xa000", *("    .word " + tails.get(seq, "0") for seq in entries),
+    return [".org 0xa000", *("    .word " + labels[seq] for seq in entries),
             *rows, "    ret", *code]
 
 
@@ -149,27 +198,74 @@ def cars():
 DEPTHS = [*range(4, 20), 21, *range(24, 43, 2), 45, 48, 51, 54, 57]
 
 
-def car_code(shift=0):
+def vehicles():
+    yield list(cars())[3:7]
+    for kind in ("truck", "saloon", "bike"):
+        image = Image.new("L", (32, 22))
+        pen = ImageDraw.Draw(image)
+        box = pen.rectangle
+        if kind == "truck":
+            box((3, 0, 28, 20), 3)
+            box((4, 1, 27, 15), 1)
+            for x in (6, 17):
+                box((x, 2, x+8, 14), 3)
+                box((x+1, 3, x+7, 13), 1)
+                box((x+2, 10, x+5, 11), 3)
+            box((1, 7, 2, 11), 3)
+            box((29, 7, 30, 11), 3)
+            box((13, 17, 18, 18), 1)
+        elif kind == "saloon":
+            pen.polygon([(2, 11), (7, 2), (24, 2), (29, 11)], 1, 3)
+            box((1, 10, 30, 19), 1, 3)
+            pen.polygon([(6, 9), (9, 4), (22, 4), (25, 9)], 3)
+            box((2, 13, 29, 17), 3)
+            box((12, 14, 19, 16), 1)
+            box((3, 18, 28, 18), 2)
+        else:
+            pen.ellipse((12, 0, 19, 7), 1, 3)
+            box((10, 7, 21, 17), 3)
+            box((13, 7, 18, 12), 1)
+            box((7, 8, 24, 9), 3)
+            box((14, 13, 17, 21), 3)
+            box((12, 13, 19, 15), 2)
+            box((14, 16, 17, 17), 1)
+            box((10, 17, 11, 19), 3)
+            box((20, 17, 21, 19), 3)
+        if kind != "bike":
+            y = 16 if kind == "truck" else 14
+            for x in (4, 23):
+                box((x, y, x+4, y+1), 2)
+                box((x, 19, x+4, 21), 3)
+        yield [image.resize(size, Image.Resampling.NEAREST)
+               for size in ((8, 6), (16, 10), (24, 16), (32, 22))]
+
+
+def car_code(shift=0, traffic_only=False):
     # Byte-aligned traffic is drawn first. Masked player pixels go on top.
     sprites = list(cars())
-    # Traffic emerges roof first: clip the bottom, not the top of the car.
-    partial = [car.crop((0, 0, car.width, h)) for car in sprites[3:5] for h in range(1, car.height)]
-    frames = sprites[:7] + sprites[3:7] + partial + sprites[7:] + sprites[7:]
-    code = [".org 0xe000" if shift else ".org 0x8000",
-            "    .word " + ", ".join(f"car_{i}" if not shift or i < 3 or i >= 25 else "0"
+    frames = sprites[:3] + [None]*4 + sprites[3:7] + [None]*14 + sprites[7:]*2 + sprites[1:3]
+    if traffic_only:
+        frames = []
+        for fleet in vehicles():
+            frames.extend([None]*3 + fleet + [None]*4 +
+                          [car.crop((0, 0, car.width, h)) for car in fleet[:2]
+                           for h in range(1, car.height)] + [None]*7)
+    code = [".org 0xe000" if shift or traffic_only else ".org 0x8000",
+            "    .word " + ", ".join(f"car_{i}" if frames[i] and (not shift or i < 3 or i >= 25) else "0"
                                      for i in range(len(frames)))]
-    for index, sprite in enumerate(frames):
-        if shift and 3 <= index < 25:
+    for number, sprite in enumerate(frames):
+        index = number % 32
+        if sprite is None or shift and 3 <= index < 25:
             continue
-        code.append(f"car_{index}:")
+        code.append(f"car_{number}:")
         if index >= 27:
             # Steady steering moves 2 or 4 pixels. Overwrite the union of
             # both footprints in one pass when no traffic is underneath.
             start = shift
-            if index == 28 and shift < 4:
+            if index % 2 == 0 and shift < 4:
                 code.append("    dcr h")
                 start += 8
-            width = (start + 40 + (4 if index == 27 else 0) + 7) & ~7
+            width = (start + 40 + (4 if index % 2 else 0) + 7) & ~7
             padded = Image.new("L", (width, sprite.height))
             padded.paste(sprite, (start, 0))
             sprite = padded
@@ -238,7 +334,7 @@ def profile(t):
     return depths
 
 
-def profiles(early):
+def profiles(early, positions=None):
     data = bytearray()
     for t in range(128):
         # Bend changes happen on whole steps. Offset the more expensive
@@ -266,60 +362,96 @@ def profiles(early):
         heading = min(60, sweep + (sweep + 2) // 5) * (1 if phase < 128 else -1)
         bend = -round(heading / 6)
         drop = round(11 * (1 - math.cos(math.pi * min(t, 96) / 48)))
-        z = DEPTHS[(t + 17) % 32]
-        z -= round(drop * max(0, z - 20) / 37)
-        y = next((i for i, depth in enumerate(depths) if depth >= z), z)
-        if z < depths[0]:
-            y = 2 * (z - depths[0])
-        assert y + 6 <= 64 - drop
-        curve = (128 + heading) * 256 + bend * z * (65 - z) // 2
-        struct.pack_into("<bBBBBbH", record, 40, -drop, 130, 124 - y,
-                         z, heading & 255, bend, curve)
+        struct.pack_into("<bBBb", record, 40, -drop, 130, heading & 255, bend)
+        columns = []
+        for slot in range(2):
+            vehicle = ((t+1)//16 + slot) % 4
+            z = DEPTHS[(t+1)%16 + (0 if slot else 16)]
+            z -= round(drop * max(0, z - 20) / 37)
+            y = next((i for i, depth in enumerate(depths) if depth >= z), z)
+            if z < depths[0]:
+                y = 2 * (z - depths[0])
+            assert y + 6 <= 64 - drop
+            n = lanes(step, max(0, y))
+            half = round((12 + 2*z) * (n+2) / 5)
+            lane = min(84, round(half*(n-1)/n)) * (1 if vehicle & 1 else -1)
+            pose = 3 + sum(z >= limit for limit in (10, 24, 40))
+            curve = (128 + heading + lane + 4 - 4*(pose-2)) * 256 + bend * z * (65 - z) // 2
+            xs = [(curve + (pan-heading)*4*z)//2048 for pan in range(-10, 11)]
+            assert 0 <= min(xs) <= max(xs) <= 32-(pose-2)
+            columns.append(xs)
+            struct.pack_into("<BBB", record, 44+slot*3, 124-y, pose, vehicle*32)
+        # A single lookup tracks both cars across all 21 camera positions.
+        record[50] = 160 + min(columns[1])
+        if positions is not None:
+            for i, (near, far) in enumerate(zip(*columns)):
+                positions[i*256+phase] = near + 32*(far-min(columns[1]))
         data.extend(record)
     return data
 
 
-def morph_sequences(road, bank, shift):
-    for i in range(64):
-        z, pose = divmod(i, 8)
-        z += bank * 8
-        if 0 <= z + shift < 40:
-            yield i, [transition(road[z], pose, k // 2 - 2, k & 1, road[z + shift])
-                      for k in range(10)]
+def refresh_tables(road):
+    # Only a change of layout or source depth needs this slow path. Bake
+    # the union of possible changes, not the span between the two curbs.
+    updates = {}
+    records = (profiles(True), profiles(False))
 
+    def center(t, half, pan, z):
+        h, b = struct.unpack_from("bb", records[half], t*64+42)
+        return 128 + 2*(((64-z)*h*4 + pan*4*z + b*z*(65-z)//2)//512)
 
-def morph_bank(sequences, shift, addresses):
-    # Each list is a stack of calls. Bit 15 terminates the last address.
-    base = 0x8000 if shift == -1 else 0xe000
-    data = bytearray(128 + 64 * 20)
-    lists = {}
-    for i, entries in sequences:
-        struct.pack_into("<H", data, i * 2, base + 128 + i * 20)
-        for k, seq in enumerate(entries):
-            assert seq, "a depth change must write at least one byte"
-            if seq not in lists:
-                lists[seq] = base + len(data)
-                for j, piece in enumerate(seq):
-                    end = 0x8000 if j == len(seq) - 1 else 0
-                    data.extend(struct.pack("<H", addresses[piece] | end))
-            struct.pack_into("<H", data, 128 + i * 20 + k * 2, lists[seq])
-    return data
+    for t in range(128):
+        current = profile(t) + list(range(40, 64))
+        previous = profile((t - 1) % 128) + list(range(40, 64))
+        for y, (z, w) in enumerate(zip(current, previous)):
+            n, old = lanes(t, y), lanes(t - 1, y)
+            if (n, z) == (old, w):
+                continue
+            positions = set()
+            for pan in range(-10, 11):
+                mid = center(t, 1, pan, z)
+                for prev in range(max(-10, pan-1), min(10, pan+1)+1):
+                    positions.add((mid, center(t, 0, prev, w)))
+            for mid, before in positions:
+                for a, b in ((2, 4), (3, 4), (3, 5)):
+                    pose = (mid & 6) + (((PAINT[z]-8*t-b)&8)>>3)
+                    mark = ((PAINT[w]-8*t-a)&8)>>3
+                    changes = updates.setdefault((z, n, pose), set())
+                    seq = transition(road[n,z], pose, (before-mid)//2, mark, road[old,w])
+                    for x, *values in seq:
+                        changes.update((x+i, v) for i, v in enumerate(values)
+                                       if 0 <= mid//8+x%96+i-32 < 32)
+    for bank in range(8):
+        base = 0xe000 if bank & 1 else 0x8000
+        data = bytearray(1024)
+        pointers = {}
+        for (z, n, pose), changes in sorted(updates.items()):
+            if z//16 != bank//2:
+                continue
+            seq = tuple(sorted((x, v) for x, v in changes if (x < 96) == bool(bank & 1)))
+            if seq not in pointers:
+                pointers[seq] = base + len(data)
+                for x, value in seq:
+                    data.extend((96+x, value))
+                data.append(0)
+            struct.pack_into("<H", data, (z%16)*64 + (n-2)*16 + pose*2, pointers[seq])
+        data += bytes(len(data)%2)
+        yield bank//2, 1 if bank & 1 else -1, data
 
 
 def bake():
     OUT.mkdir(exist_ok=True)
-    rows = list(road_rows())
+    road = {}
+    for n in (2, 3, 4):
+        rows = list(road_rows(n))
+        for z in range(64):
+            road[n, z] = [[rows[z*8 + p//2 + (p&1)*4].point(
+                lambda v: 255 if v & bit else 0, "1").tobytes() for bit in (8, 4)] for p in range(8)]
     banks = [[] for _ in range(8)]
     init = ["initial_road:", "    mvi c, 255"]
     pieces = {}
-    road = []
     for z in range(64):
-        planes = []
-        for pose in range(8):
-            row = rows[z * 8 + pose // 2 + (pose & 1) * 4]
-            planes.append([bytes(sum(128 >> i for i in range(8) if row.getpixel((x + i, 0)) & bit)
-                                 for x in range(0, 512, 8)) for bit in (8, 4)])
-        road.append(planes)
+        planes = road[lanes(127, z), z]
         for plane, pixels in enumerate(planes[0]):
             if not plane:
                 full = [x for x, v in enumerate(pixels[16:48]) if v == 255]
@@ -329,20 +461,24 @@ def bake():
                 if value and (plane or value != 255):
                     init.extend([f"    lxi h, {(128 + 96 * plane + x) * 256 + 129 - z}",
                                  f"    mvi m, {value}"])
-        for pose in range(8):
-            # Six pixels either way covers four pixels of steering plus bending.
-            for index in range(16):
-                seq = transition(planes, pose, index // 2 - 3, index & 1) if index < 14 else ()
-                banks[z // 8].append(seq)
-                for piece in seq:
-                    pieces.setdefault(piece, f"store_{len(pieces)}")
-    morphs = {(bank, shift): list(morph_sequences(road, bank, shift))
-              for bank in range(5) for shift in (-1, 1)}
-    for sequences in morphs.values():
-        for _, entries in sequences:
-            for seq in entries:
-                for piece in seq:
-                    pieces.setdefault(piece, f"store_{len(pieces)}")
+        for n in (2, 3, 4):
+            for pose in range(8):
+                for index in range(6):
+                    seq = transition(road[n,z], pose, index//2 - 1, index&1)
+                    banks[z//8].append(seq)
+    counts = Counter(p for bank in banks for seq in bank for p in seq)
+    for number, bank in enumerate(banks):
+        for i, seq in enumerate(bank):
+            expanded = []
+            for piece in seq:
+                if len(piece) == 3 and counts[piece] < (9 if number >= 6 else 15):
+                    x, a, b = piece
+                    expanded.extend([(x, a), (x+1, b)])
+                else:
+                    expanded.append(piece)
+            bank[i] = tuple(sorted(expanded, key=lambda p: (counts[p], p)))
+            for piece in expanded:
+                pieces.setdefault(piece, f"store_{len(pieces)}")
     code = [".org 0x2000"]
     for piece, name in pieces.items():
         code.extend([name + ":", *store_code(piece)])
@@ -359,7 +495,7 @@ def bake():
     init.append("    ret")
     for count in range(32, 0, -1):
         init.extend([f"fill_{count}:", "    mov m, c", "    inr h"])
-    initial = assemble("INITIAL", [".org 0xd480", *init, "    ret"])
+    initial = assemble("INITIAL", [".org 0xd800", *init, "    ret"])
     table = ['drivers_name: .text "DRIVERS BIN"',
              f"drivers_load: .word drivers_name, 0x8000, {len(actors) + len(actors) % 2}",
              "    .byte 0"]
@@ -367,11 +503,10 @@ def bake():
         name = f"PATCH{bank}"
         data = assemble(name, bank_code(entries, addresses, bank))
         if bank == 0:
-            # Column-major, bottom first, for the startup copy from $D000.
+            data += bytes(0x3800 - len(data)) + initial
+        if bank == 1:
             pixels = skyline().tobytes()
-            data += bytes(0x3000 - len(data))
-            data += b"".join(pixels[x::32][::-1] for x in range(32))
-            data += initial
+            data += bytes(0x3800 - len(data)) + b"".join(pixels[x::32][::-1] for x in range(32))
         if len(data) > 16384:
             raise ValueError(f"{name} exceeds executable window: {len(data)}")
         (OUT / (name + ".BIN")).write_bytes(data + bytes(len(data) % 2))
@@ -380,9 +515,11 @@ def bake():
                       "    .byte 0"])
     table.extend([".align 4096", f'stores: .incbin "{OUT.as_posix()}/STORES.BIN"',
                   ".if stores != 0x2000", '    .error "transition target base moved"', ".endif"])
-    extras = [(bank, shift, morph_bank(sequences, shift, addresses))
-              for (bank, shift), sequences in morphs.items()]
-    extras.extend([(6, -1, profiles(True)), (7, -1, profiles(False))])
+    extras = list(refresh_tables(road))
+    fleet = assemble("HILL9", car_code(traffic_only=True))
+    positions = bytearray(21*256)
+    extras.extend([(4, -1, positions), (4, 1, fleet + bytes(len(fleet)%2))])
+    extras.extend([(6, -1, profiles(True, positions)), (7, -1, profiles(False, positions))])
     for shift in (2, 4, 6):
         data = assemble(f"SHIFT{shift}", car_code(shift))
         extras.append((4 + shift // 2, 1, data + bytes(len(data) % 2)))

@@ -11,10 +11,10 @@ from pathlib import Path
 
 import msgpack
 from PIL import Image
-from bake import cars, skyline
+from bake import cars, road_rows, skyline, vehicles
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from race import PAINT, road_rows
+from race import PAINT
 
 AUDIT = "--audit" in sys.argv
 BUILD = Path("build/audit" if AUDIT else "build")
@@ -34,7 +34,7 @@ def profile(request, key, state, screen):
         address, ("road_idle", "frame", "draw_cars", "await_horizon", "commit_cars", "irq"))
     foreground, ready = map(address, ("wait_foreground", "foreground_ready"))
     turning, prepare, morph = map(address, ("turning", "load_profile", "morph"))
-    car_helpers = address("stationary_traffic")
+    car_helpers = address("check_far")
     rng = random.Random(8080)
     samples = waiting = polling = elapsed = last = 0
     start = previous = state()[0]
@@ -131,18 +131,18 @@ def check(sock, stream):
         return image.resize((256, 256), Image.Resampling.NEAREST)
 
     def center(z, offset, bend, t, phase):
-        sweep = 64 - abs((phase // 2) - 64)
+        sweep = 64 - abs((2*(t%64) + (phase//4)%2) - 64)
         heading = min(60, round(1.2 * sweep))
         if t >= 64:
             heading = -heading
         assert bend == -round(heading / 6)
-        pan = (offset + (offset >= 0)) // 2
+        pan = (offset + (2 if offset >= 0 else 1)) // 4
         return 128 + ((64 - z) * heading * 4 + pan * 4 * z + bend * z * (65 - z) // 2) // 256
 
     def road_depth(y, t, phase):
         if y >= 40:
             return y
-        t = (t - (phase % 4 < 2)) % 128
+        t = (t - (phase % 8 < 4)) % 128
         ridge = max(0, (min(t, 96 - t) - 2 * y) // 4)
         dip = max(0, (min(t - 72, 128 - t) - 3 * abs(y - 20) // 2) // 4)
         return y + ridge - dip
@@ -151,11 +151,15 @@ def check(sock, stream):
         for y in range(64):
             z = road_depth(y, t, phase)
             mid = center(z, offset, bend, t, phase)
-            row = rows[z * 8 + (((PAINT[z] - phase) & 8) >> 1) + ((mid & 6) >> 1)]
+            section = (t - 16 - (phase % 8 < 4) - y//4) % 128
+            count = (4, 3, 2, 3)[section//32]
+            row = rows[count][z * 8 + (((PAINT[z] - phase) & 8) >> 1) + ((mid & 6) >> 1)]
             start = 256 - (mid & ~7)
             yield row.crop((start, 0, start + 256, 1)).tobytes()
 
     sprites = list(cars())
+    fleet = list(vehicles())
+    visible_types = set()
     depths = [*range(4, 20), 21, *range(24, 43, 2), 45, 48, 51, 54, 57]
     seen = set()
 
@@ -167,27 +171,36 @@ def check(sock, stream):
 
     def overlay(offset, bend, phase, player, t):
         rise = hill(t)
-        assert phase // 4 == t % 64
+        assert phase // 8 == t % 32
         image = Image.new("L", (256, 64))
         if rise:
             image.paste(3, (0, 64 + rise, 256, 64))
-        step = ((phase + 68) & 255) // 4
-        z = depths[step % 32]
-        z += round(rise * max(0, z - 20) / 37)
-        traffic = 3 + sum(z >= threshold for threshold in (10, 24, 40))
-        x = (center(z, offset, bend, t, phase) & ~1) + (1 if step >= 32 else -1) * (8 + z + z // 4)
-        car = sprites[traffic]
-        x = (x + 4 - car.width // 2) & ~7
-        ridge = road_depth(0, t, phase)
-        y = (2 * (z - ridge) if z < ridge else
-             next(i for i in range(64) if road_depth(i, t, phase) >= z))
-        visible = max(0, min(car.height, 6 + y))
-        if visible:
-            image.paste(car.crop((0, 0, car.width, visible)), (x, 6 + y - visible))
+        for slot in (1, 0):
+            vehicle = ((t+1)//16 + slot) % 4
+            z = depths[(t+1)%16 + 16*(1-slot)]
+            z += round(rise * max(0, z - 20) / 37)
+            traffic = 3 + sum(z >= threshold for threshold in (10, 24, 40))
+            car = fleet[vehicle][traffic-3]
+            ridge = road_depth(0, t, phase)
+            y = (2 * (z - ridge) if z < ridge else
+                 next(i for i in range(64) if road_depth(i, t, phase) >= z))
+            section = (t - 16 - (phase % 8 < 4) - max(0, y)//4) % 128
+            n = (4, 3, 2, 3)[section//32]
+            half = round((12 + 2*z) * (n+2) / 5)
+            side = min(84, round(half*(n-1)/n)) * (1 if vehicle & 1 else -1)
+            x = (center(z, offset, bend, t, phase) + side + 4 - car.width//2) & ~7
+            visible = max(0, min(car.height, 6 + y))
+            if visible:
+                image.paste(car.crop((0, 0, car.width, visible)), (x, 6 + y - visible))
+                seen.add(traffic)
+                if not slot and car.width == 32:
+                    visible_types.add(vehicle)
         hero = sprites[player - 18 if player >= 25 else player]
         image.paste(hero, (player_x(offset), 36 + rise), hero.point(lambda p: 255 if p else 0))
-        seen.update((player, traffic))
+        seen.add(player)
         return image
+
+    widths = {}
 
     def verify(previous=None, *, parked=False):
         start = state()[0]
@@ -215,6 +228,14 @@ def check(sock, stream):
                 assert actual == expected, (state(), x, z, actual, expected)
                 car = (2 if vram[addr + 8192] & mask else 0) | (1 if vram[addr + 16384] & mask else 0)
                 assert car == layer[z * 256 + x], (state(), x, z, car, layer[z * 256 + x])
+            # Count painted dividers inside the verified asphalt, excluding curbs.
+            if z == 24 and t in (13, 45, 109):
+                asphalt = row.strip(b"\x00\x04\x0c")
+                dividers = len(re.findall(b"\x0c+", asphalt))
+                if dividers:
+                    count = {13: 3, 45: 4, 109: 2}[t]
+                    assert dividers == count - 1, (t, dividers)
+                    widths[count] = len(asphalt)
         return state()[0], vram
 
     request(2)
@@ -249,7 +270,7 @@ def check(sock, stream):
             assert memory(0x1a000 + bank * 65536, len(code)) == code, bank
 
     verify_banks()
-    rows = list(road_rows())
+    rows = {n: list(road_rows(n)) for n in (2, 3, 4)}
     writes = []
     verify(parked=True)
     assert state()[1] == 0
@@ -290,10 +311,13 @@ def check(sock, stream):
     previous_frame = verify()
     # Cover a complete 128-step profile including both signs of relief.
     visited = set()
-    for _ in range(320):
+    for _ in range(620):
         previous_frame = verify(previous_frame)
-        visited.add(memory(0x15a, 1)[0])
+        t = memory(0x15a, 1)[0]
+        visited.add(t)
     assert visited == set(range(128)), visited
+    assert widths[2] < widths[3] < widths[4], widths
+    assert visible_types == set(range(4)), visible_types
     # White is shared with the stripes. Red and black identify car-only pixels.
     colors = {0: 3, 32: 2, 224: 1}
     samples = []
@@ -301,11 +325,12 @@ def check(sock, stream):
     previous = -1
     captures = {}
     capture_steps = (32, 48, 80, 96)
+    traffic_steps = (109, 13, 45, 93, 125, 29)
     horizons = set()
     vanishing_points = set()
     car_box = (104, 159, 152, 187)
     turns = {0: initial.crop(car_box)}
-    for step in range(330):
+    for step in range(630):
         if step % 75 == 0:
             key(LEFT, step % 150 == 0)
             key(RIGHT, step % 150 != 0)
@@ -343,7 +368,7 @@ def check(sock, stream):
         assert all(scan.getpixel((x, 189))[:3] != (0, 0, 0) for x in range(256))
         assert not scan.crop((0, 190, 256, 256)).convert("RGB").getbbox()
         image = scan.crop((0, 121, 256, 195))
-        if t in capture_steps:
+        if t in capture_steps or t in traffic_steps:
             captures[t] = scan.crop((0, 0, 256, 195))
         samples.append((len(poses) - 1, bytes(colors[g] if r in (0, 224) else 0
                                             for r, g, _, _ in image.get_flattened_data())))
@@ -360,6 +385,10 @@ def check(sock, stream):
     for i, t in enumerate(capture_steps):
         preview.paste(captures[t], (256 * (i % 2), 195 * (i // 2)))
     preview.resize((1024, 780), Image.Resampling.NEAREST).save(BUILD / "hills.png")
+    traffic_strip = Image.new("RGB", (768, 216))
+    for i, t in enumerate(traffic_steps):
+        traffic_strip.paste(captures[t].crop((0, 84, 256, 192)), (256*(i%3), 108*(i//3)))
+    traffic_strip.resize((1536, 432), Image.Resampling.NEAREST).save(BUILD / "traffic.png")
     key(LEFT, False)
     key(RIGHT, True)
     previous_frame = verify()
@@ -372,7 +401,7 @@ def check(sock, stream):
     offroad = Image.new("RGB", (512, 195))
     for direction, limit, left in ((LEFT, 40, 0), (RIGHT, -40, 216)):
         key(direction, True)
-        for _ in range(450):
+        for _ in range(750):
             run(1)
             if state()[4] == limit and memory(0x15a, 1)[0] == 46:
                 break
@@ -396,8 +425,8 @@ def check(sock, stream):
         assert on_grass > 100, (direction, on_grass)
         offroad.paste(scan.crop((0, 0, 256, 195)), (0 if direction == LEFT else 256, 0))
     offroad.resize((1024, 390), Image.Resampling.NEAREST).save(BUILD / "offroad.png")
-    for _ in range(300):
-        if memory(0x15a, 1)[0] == 41:
+    for _ in range(650):
+        if memory(0x15a, 1)[0] == 45:
             break
         run(1)
     key(UP, False)
