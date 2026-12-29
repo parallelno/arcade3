@@ -41,19 +41,32 @@ again. Each change starts at the horizon and works toward the player,
 moving only the outside edge. The two through lanes keep their width and
 center divider. The third lane opens on the right, the fourth on the
 left, and narrowing reverses that order.
-Two staggered traffic slots cycle through a coupe, box truck, sedan and
+Two staggered traffic slots cycle through a coupe, pickup, sedan and
 motorcycle. Each vehicle approaches in four sizes and follows a through
 lane. Its center is within one pixel of the lane center at the tire
 contact row, including on hills and through lane changes.
-The road shows 42..64 rows below a 256 x 36 skyline. This experiment has
-no collisions, dashboard, sound or backbuffer.
+The five steering poses have detailed rear lights, glass and bodywork.
+Traffic uses `ref\Retro Vehicle Sprite Sheet.png`. Move into the lane of
+an approaching vehicle to trigger a four-frame explosion above the car.
+The effect is visual only: it does not deduct speed or damage points.
+
+The checkered START gantry, starter and lights mark the beginning of
+each lap. Pass the FINISH gantry to loop straight into the next lap.
+Direction signs, billboards, cones, tires, flags, fences and barriers
+approach in three sizes. The road shows 42..64 rows below a 256 x 36
+skyline. This experiment has no dashboard, sound or backbuffer.
 Boot the floppy, not the ROM: it loads executable code onto two RAM disks.
 
 The build converts `src\skyline.png` into a 1,152-byte, one-bit skyline
 with solid blue sky, white clouds and a dithered town. At boot, the CPU
 copies it from `$D800` in `PATCH1.BIN` to `$8000`. A constant `$E000`
 background selects blue and white, shared with the curbs. The skyline
-scrolls vertically with the hills without per-frame copies. The renderer
+scrolls vertically with the hills without per-frame copies. The town
+also pans up to 24 pixels either way with the bends. The clouds stay
+fixed horizontally. Two 512-byte town strips in `PATCH2.BIN` provide
+four-pixel steps by wrapping columns at the screen edge. The PIT lets
+the renderer defer a small shift rather than copy during town scanout.
+The renderer
 exposes wrapped sky rows during blanking and restores the black lower edge
 after the scroll latch. The town meets the road directly at every offset.
 
@@ -97,6 +110,13 @@ traffic. Unchanged cars need no redraw. The remaining depths follow, with
 the final eight scheduled after the next interrupt. There are no per-line
 beam checks, so the road can still show a partially updated line.
 
+The gantries use compiled word stores in `HILL0.BIN` and `HILL4.BIN`.
+Explosion frames share `HILL8.BIN` with the position table. Roadside
+programs are split between resident memory and `HILL9.BIN`. The renderer
+borrows the stack for full sprite erases and changed profile records,
+checking the PIT before disabling interrupts for each burst. Partly
+hidden traffic still uses a clipped erase at the crest.
+
 The route repeats every 128 steps (256 distance units). Paint still
 advances at the original speed. Port 3 moves the horizon
 between screen rows 126 and 148. The player stays at rows 162..183.
@@ -117,20 +137,20 @@ changes of curvature to smooth lateral motion at mid-distance.
 `HILL0.BIN` through `HILL7.BIN` contain sparse refresh lists in
 the `$8000` and `$E000` windows of disk one. Each list maps over
 the opposite plane, leaving its destination directly writable.
-The twelve `HILL` resources total 78,998 bytes across the existing two disks.
+The twelve `HILL` resources total 87,430 bytes across the existing two disks.
 
 At maximum speed, alternating steering every 200 refreshes for 1,200
 refreshes, v6emul measured **1,200 renders / 71,884,804 CPU cycles = 50.08 fps**
 at 3 MHz, including active steering. `road-profile` checks the completion
-counter and compares consecutive screen images at each refresh. No refresh
-lacked a completion (previously 193); neither run had identical consecutive
-scanouts. A completion is not a buffer swap: the old renderer could draw
-parts of a new image before finishing it.
+counter and compares consecutive screen images at each refresh. All 1,200
+refreshes had a completion and no consecutive scanouts were identical.
+This measures one drive, not a guarantee for every input sequence.
 
-Random PC sampling (600..1,400 cycles apart) estimated 25.4% waiting for
-raster alignment and 0.2% idle. This is not guaranteed per-frame capacity.
-The longest sampled road pass took 28.6 ms and the largest gap between
-completions was 32.4 ms. `road-test` saves `build\junctions.png`,
+Random PC sampling (600..1,400 cycles apart) estimated 25.2% waiting for
+raster alignment and 0.2% idle. Gates and props took about 1.0% and
+town movement 1.3%, with shared erases counted separately. The longest
+sampled road pass took 29.5 ms and the largest gap between completions
+was 32.1 ms. `road-test` saves `build\race.png`, `build\crash.png`, `build\junctions.png`,
 `build\traffic.png`, `build\hills.png`,
 `build\offroad.png` and `build\turns.png` and checks road and overlay pixels,
 live car scanout and both RAM disks. It then runs a separate instrumented

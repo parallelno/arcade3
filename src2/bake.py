@@ -8,8 +8,8 @@ from itertools import combinations
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from PIL import Image, ImageDraw
-from race import PAINT, SRC, coupe
+from PIL import Image, ImageChops, ImageDraw
+from race import ATLAS, PAINT, SRC, coupe, cutout, explosions, roadside, street, text
 
 AUDIT = "--audit" in sys.argv
 OUT = Path("build/audit" if AUDIT else "build")
@@ -144,15 +144,19 @@ def bank_code(entries, addresses, bank):
     for key in range(256):
         rows.append(f"    .byte {((key & 7) * 12 + 4 - 2 * (key & 254)) & 255}")
     rows.append("project_rows:")
+    main, helpers = rows, []
     for z in range(bank * 8, bank * 8 + 8):
         key = ["    lda 0x165", f"    adi {((7 - PAINT[z]) & 15) << 4}",
                "    rlc", "    mov a, h", "    rar", "    rlc"]
+        # Keep the unchanged-depth path inline; only branch out for stores
+        # and projected rows that repeat or skip a depth.
         rows.append("    push h")
         if z < 40:
             rows.extend([f"    lda {0x166 + z}", "    ora a", f"    jm special_{z}",
                          "    mov l, a", *key, "    mvi h, 1", "    cmp m",
-                         f"    cnz store_{z}", f"    jmp same_{z}",
-                         f"special_{z}:", "    ani 63", f"    jz same_{z}",
+                         f"    cnz store_{z}"])
+            rows = helpers
+            rows.extend([f"special_{z}:", "    ani 63", f"    jz same_{z}",
                          "    mov l, a", *key, "    push psw", f"    call draw_{z}",
                          f"    lda {0x166 + z}", "    ani 127", "    cpi 64", f"    jc one_{z}",
                          "    sui 63", "    mov l, a", "    pop psw", f"    call draw_{z}",
@@ -187,14 +191,30 @@ def bank_code(entries, addresses, bank):
             rows.append(f"    jmp same_{z}")
         rows.extend([f"refresh_{z}:", f"    mvi c, {z}", "    call 0x1b6", "    pop d", "    pop b",
                      "    ret" if z < 40 else f"    jmp same_{z}"])
+        rows = main
         rows.extend([f"same_{z}:", "    pop h", "    dad d", "    xchg", "    dad b", "    xchg"])
     return [".org 0xa000", *("    .word " + labels[seq] for seq in entries),
-            *rows, "    ret", *code]
+            *rows, "    ret", *helpers, *code]
 
 
 def cars():
     with Image.open(SRC.parent / "ref" / "Pixel Art Sports Car Turning Sprite Sheet.png") as sheet:
         straight, left, sharp = (coupe(sheet, i).crop((0, 0, 40, 22)) for i in range(3))
+    # Preserve the tail-light housings, diffuser and glass highlights at
+    # the final pixel size instead of losing them to palette reduction.
+    for image, center, radius in ((straight, 20, 16), (left, 24, 14), (sharp, 27, 11)):
+        pen = ImageDraw.Draw(image)
+        pen.line((center-6, 3, center+3, 3), 11)
+        pen.line((center-7, 4, center-5, 4), 11)
+        pen.line((center-radius, 8, center+radius-1, 8), 1)
+        pen.rectangle((center-4, 13, center+3, 16), 1)
+        pen.rectangle((center-3, 14, center+2, 15), 12)
+        pen.line((center-2, 15, center+1, 15), 1)
+        for x in (center-radius, center+radius-6):
+            pen.rectangle((x, 9, x+5, 11), 1)
+            for dx in (1, 4):
+                pen.point((x+dx, 9), 12)
+                pen.point((x+dx, 10), 4)
     hero = [straight, left, left.transpose(Image.Transpose.FLIP_LEFT_RIGHT)]
     traffic = [straight.resize(size, Image.Resampling.NEAREST)
                for size in ((8, 6), (16, 10), (24, 16), (32, 22))]
@@ -208,45 +228,35 @@ DEPTHS = [*range(4, 20), 21, *range(24, 43, 2), 45, 48, 51, 54, 57]
 
 
 def vehicles():
-    yield list(cars())[3:7]
-    for kind in ("truck", "saloon", "bike"):
-        image = Image.new("L", (32, 22))
-        pen = ImageDraw.Draw(image)
-        box = pen.rectangle
-        if kind == "truck":
-            box((3, 0, 28, 20), 3)
-            box((4, 1, 27, 15), 1)
-            for x in (6, 17):
-                box((x, 2, x+8, 14), 3)
-                box((x+1, 3, x+7, 13), 1)
-                box((x+2, 10, x+5, 11), 3)
-            box((1, 7, 2, 11), 3)
-            box((29, 7, 30, 11), 3)
-            box((13, 17, 18, 18), 1)
-        elif kind == "saloon":
-            pen.polygon([(2, 11), (7, 2), (24, 2), (29, 11)], 1, 3)
-            box((1, 10, 30, 19), 1, 3)
-            pen.polygon([(6, 9), (9, 4), (22, 4), (25, 9)], 3)
-            box((2, 13, 29, 17), 3)
-            box((12, 14, 19, 16), 1)
-            box((3, 18, 28, 18), 2)
-        else:
-            pen.ellipse((12, 0, 19, 7), 1, 3)
-            box((10, 7, 21, 17), 3)
-            box((13, 7, 18, 12), 1)
-            box((7, 8, 24, 9), 3)
-            box((14, 13, 17, 21), 3)
-            box((12, 13, 19, 15), 2)
-            box((14, 16, 17, 17), 1)
-            box((10, 17, 11, 19), 3)
-            box((20, 17, 21, 19), 3)
-        if kind != "bike":
-            y = 16 if kind == "truck" else 14
-            for x in (4, 23):
-                box((x, y, x+4, y+1), 2)
-                box((x, 19, x+4, 21), 3)
-        yield [image.resize(size, Image.Resampling.NEAREST)
-               for size in ((8, 6), (16, 10), (24, 16), (32, 22))]
+    with Image.open(SRC.parent / "ref" / "Retro Vehicle Sprite Sheet.png") as sheet:
+        for kind, box in enumerate(((383, 86, 594, 213), (387, 522, 589, 671),
+                                    (383, 305, 594, 429), (424, 762, 539, 917))):
+            width = (32, 30, 32, 16)[kind]
+            source = sheet.crop(box).resize((width, 22), Image.Resampling.LANCZOS)
+            image = Image.new("L", (32, 22))
+            for i, (r, g, b, a) in enumerate(source.get_flattened_data()):
+                if a < 108:
+                    continue
+                if r > 1.45*g and r > 90:
+                    color = 2
+                elif max(r, g, b) > (82, 115, 114, 100)[kind]:
+                    color = 1
+                else:
+                    color = 3
+                image.putpixel(((32-width)//2+i%width, i//width), color)
+            pen = ImageDraw.Draw(image)
+            if kind == 3:
+                pen.ellipse((13, 0, 18, 5), 1, 3)
+                pen.line((14, 3, 17, 3), 3)
+                pen.rectangle((14, 9, 17, 10), 2)
+            else:
+                pen.rectangle((13, 14, 18, 15), 1)
+                pen.line((12, 4, 18, 4), 1)
+                for x in (4, 24):
+                    pen.line((x, 10, x+3, 10), 2)
+                    pen.point((x, 10), 1)
+            yield [image.resize(size, Image.Resampling.NEAREST)
+                   for size in ((8, 6), (16, 10), (24, 16), (32, 22))]
 
 
 # Traffic directories share the space after the road refresh lists.
@@ -257,7 +267,11 @@ def car_code(shift=0, vehicle=None, visible=None):
     sprites = list(cars())
     frames = sprites[:3] + [None]*4 + sprites[3:7] + [None]*14 + sprites[7:]*2 + sprites[1:3]
     origin = 0xe000 if shift else 0x8000
-    if vehicle is not None:
+    if vehicle == -1:
+        origin = 0x9500
+        frames = [None]*128
+        frames[6::32] = list(blasts())
+    elif vehicle is not None:
         origin = FLEET[vehicle][1]
         frames = [None]*128
         fleet = list(vehicles())[vehicle]
@@ -352,9 +366,167 @@ def skyline():
     bayer = ((0, 8, 2, 10), (12, 4, 14, 6), (3, 11, 1, 9), (15, 7, 13, 5))
     for y in range(36):
         for x in range(256):
-            threshold = 4 if y < 18 else bayer[y % 4][x % 4]
+            threshold = 4 if y < 20 else bayer[y % 4][x % 4]
             image.putpixel((x, y), sky.getpixel((x, y)) > threshold)
+    image.paste(0, (0, 16, 256, 20))
     return image
+
+
+def overlay_data(image):
+    # The blitter traverses each plane in 16-row strips, bottom first.
+    assert image.width % 8 == image.height % 16 == 0
+    data = bytearray()
+    for top in range(0, image.height, 16):
+        for bit in (2, 1):
+            plane = image.crop((0, top, image.width, top+16)).point(
+                lambda p: 255 if p & bit else 0, "1").tobytes()
+            stride = image.width//8
+            for x in range(stride):
+                data.extend(plane[x::stride][::-1])
+    return data
+
+
+def race_gate(finish):
+    image = Image.new("L", (112, 48))
+    pen = ImageDraw.Draw(image)
+    for x in (2, 102):
+        pen.rectangle((x, 16, x+7, 47), 3)
+        for y in range(20, 46, 6):
+            pen.line((x+1, y, x+6, y+5), 1)
+            pen.line((x+1, y+5, x+6, y), 1)
+    pen.rectangle((0, 0, 111, 19), 3)
+    pen.rectangle((1, 1, 110, 18), 1)
+    pen.rectangle((18, 2, 93, 17), 3 if finish else 2)
+    for x in (2, 94):
+        for i in range(4):
+            for j in range(4):
+                if (i+j) % 2:
+                    pen.rectangle((x+i*4, 2+j*4, x+i*4+3, 5+j*4), 3)
+    title = "FINISH" if finish else "START"
+    text(image, 57-4*len(title), 5, title, 1)
+    if not finish:
+        pen.rectangle((31, 19, 80, 28), 3)
+        for x in range(33, 80, 10):
+            pen.ellipse((x, 20, x+6, 26), 2)
+            pen.point((x+2, 21), 1)
+        with Image.open(SRC.parent / "ref" / "Retro Racing Flag Girl Sprite Sheet.png") as sheet:
+            flag = cutout(sheet, (54, 0, 414, 470), (21, 27))
+            flag = flag.point([1,3,3,3,2,3,1,1,3,1,3,1,1,3,1,2,0] + [0]*239)
+            image.paste(flag, (11, 21), flag.point(lambda p: 255 if p else 0))
+    return image
+
+
+def gate_code(finish, clear=False):
+    # Group identical vertical pairs so one LXI feeds many SHLDs.
+    data = overlay_data(race_gate(finish))
+    other = overlay_data(race_gate(not finish))
+    stores = {}
+    for i in range(0, len(data), 2):
+        strip, pos = divmod(i, 448)
+        plane, pos = divmod(pos, 224)
+        column, row = divmod(pos, 16)
+        addr = 0xa9a2 + plane*8192 + column*256 + row - strip*16
+        value = int.from_bytes(data[i:i+2], "little")
+        if value or (not finish and any(other[i:i+2])):
+            stores.setdefault(0 if clear else value, []).append(addr)
+    for value, addresses in stores.items():
+        yield f"    lxi h, {value}"
+        for addr in addresses:
+            yield f"    shld {addr}"
+    yield "    ret"
+
+
+def scenery():
+    sign, _, fence, _ = roadside()
+    billboard, cone, tires, flag = street()
+    with Image.open(ATLAS) as sheet:
+        barrier = cutout(sheet, (705, 800, 897, 912), (32, 22))
+    for item in (sign, sign.transpose(Image.Transpose.FLIP_LEFT_RIGHT), billboard,
+                 cone, tires, flag, fence, barrier):
+        source = item.point([1,3,3,3,2,3,1,1,3,1,3,1,1,3,1,2,0] + [0]*239)
+        for width, height in ((10, 7), (16, 11), (24, 16)):
+            image = Image.new("L", (24, 16))
+            image.paste(source.resize((width, height), Image.Resampling.NEAREST),
+                        ((24-width)//2, 16-height))
+            if item is tires:
+                pen = ImageDraw.Draw(image)
+                left = (24-width)//2
+                for y in range(17-height, 16, max(2, height//3)):
+                    pen.line((left+2, y, left+width//2, y), 1)
+                    pen.line((left+1, y+1, left+width//2, y+1), 2)
+            yield image
+
+
+def prop_code(first):
+    yield "    .word " + ", ".join(f"prop_{i}" for i in range(first, first+12))
+    for index, image in enumerate(scenery()):
+        if not first <= index < first+12:
+            continue
+        yield f"prop_{index}:"
+        column = 0
+        data = overlay_data(image)
+        for i, value in enumerate(data):
+            if not value:
+                continue
+            x, y = divmod(i, 16)
+            if x >= 3:
+                x += 29
+            if x != column:
+                if x-column <= 2:
+                    for _ in range(x-column):
+                        yield "    inr h"
+                else:
+                    yield "    mov a, h"
+                    yield f"    adi {x-column}"
+                    yield "    mov h, a"
+                column = x
+            if not y:
+                yield "    mov l, d"
+            elif data[i-1]:
+                yield "    inr l"
+            else:
+                yield f"    mvi a, {y}"
+                yield "    add d"
+                yield "    mov l, a"
+            yield f"    mvi m, {value}"
+        yield "    ret"
+
+
+def scene_props(t):
+    # Keep the shoulders clear of the player band and the gantry.
+    if t < 5 or t >= 122:
+        return []
+    drop = round(11 * (1 - math.cos(math.pi * min(t, 96) / 48)))
+    sweep = 64 - abs(2*(t%64)-64)
+    heading = min(60, round(sweep*1.2)) * (1 if t < 64 else -1)
+    bend = -round(heading/6)
+    props = []
+    for side in (-1, 1):
+        age = (t + (8 if side == 1 else 0)) % 16
+        y = 4 + round(age*(29-drop)/15)
+        z = profile(t)[y]
+        mid = 128 + ((64-z)*heading*4 + bend*z*(65-z)//2)//256
+        n = lanes(t, y)
+        outside = 2 if (n == 4 or side == 1 and n == 3) else 1
+        # Leave room for the byte-aligned erase footprints around traffic.
+        clearance = (72 if side == 1 else 48) if y >= 12 else 32
+        x = mid + side*max(clearance, outside*lane_width(z) + 30 + z//4)
+        if side < 0 and n == 3:
+            x -= 16
+        x = (x-8)//8*8
+        if not 0 <= x <= 232:
+            continue
+        kind = (t//16 + (3 if side == 1 else 0)) % 8
+        if kind < 2:
+            kind = int(heading < 0)
+        props.append((kind*3 + age//6, x, 126+y))
+    return props
+
+
+def blasts():
+    colors = [3,3,3,3,2,3,1,1,1,1,1,1,1,3,1,2,0]
+    for frame in explosions():
+        yield frame.point(colors + [0]*239)
 
 
 def profile(t):
@@ -397,6 +569,11 @@ def profiles(early, positions=None, visible=None):
         bend = -round(heading / 6)
         drop = round(11 * (1 - math.cos(math.pi * min(t, 96) / 48)))
         struct.pack_into("<bBBb", record, 40, -drop, 130, heading & 255, bend)
+        record[52] = (4*round(heading/10)) % 256
+        record[53] = 1 if t < 5 else 2 if t >= 122 else 0
+        for i, (sprite, x, bottom) in enumerate(scene_props(t)):
+            struct.pack_into("<HH", record, 54+i*4, 2*sprite,
+                             (160+x//8)*256 + 255-bottom)
         columns = []
         for slot in range(2):
             vehicle = ((t+1)//16 + slot) % 4
@@ -552,6 +729,12 @@ def bake():
         if bank == 1:
             pixels = skyline().tobytes()
             data += bytes(0x3800 - len(data)) + b"".join(pixels[x::32][::-1] for x in range(32))
+        if bank == 2:
+            data += bytes(0x3800-len(data))
+            town = skyline().crop((0, 20, 256, 36))
+            for shift in (0, 4):
+                pixels = ImageChops.offset(town, shift, 0).tobytes()
+                data += b"".join(pixels[x::32][::-1] for x in range(32))
         if len(data) > 16384:
             raise ValueError(f"{name} exceeds executable window: {len(data)}")
         (OUT / (name + ".BIN")).write_bytes(data + bytes(len(data) % 2))
@@ -571,6 +754,16 @@ def bake():
         assert len(data) <= offset
         program = assemble(f"HILL{index}", car_code(vehicle=vehicle, visible=visible[vehicle]))
         extras[index] = bank, window, data.ljust(offset, b"\0") + program + bytes(len(program)%2)
+    for index, offset, art in (
+        (0, 0x1200, assemble("START", list(gate_code(False)))),
+        (0, 0x1a00, assemble("CLEAR", list(gate_code(False, clear=True)))),
+        (4, 0x1500, assemble("FINISH", list(gate_code(True)))),
+        (8, 0x1500, assemble("BLAST", car_code(vehicle=-1))),
+        (9, 0x1600, assemble("PROPS", [".org 0xf600", *prop_code(12)])),
+    ):
+        bank, window, data = extras[index]
+        assert len(data) <= offset, (index, len(data), offset)
+        extras[index] = bank, window, data.ljust(offset, b"\0") + art + bytes(len(art)%2)
     for shift in (2, 4, 6):
         data = assemble(f"SHIFT{shift}", car_code(shift))
         extras.append((4 + shift // 2, 1, data + bytes(len(data) % 2)))
@@ -585,6 +778,19 @@ def bake():
                       f"    .byte 0, {window + bank % 4}, {bank // 4}"])
     positions = [108 - 2 * round(54 * offset / 40) for offset in range(-40, 41)]
     table.append("player_positions: .byte " + ", ".join(map(str, positions)))
+    table.append("prop_table:")
+    table.extend(prop_code(0))
+    table.append("read_profile:")
+    table.extend(["    di", "    sphl"])
+    for field, size in (("destinations", 40), ("next_scroll", 2), ("heading", 2),
+                        ("traffic_y", 8), ("next_sky", 10)):
+        for i in range(0, size, 2):
+            table.append("    pop h")
+            if field == "heading":
+                table.extend(["    mov a, l", "    sta heading", "    mov a, h", "    sta bend"])
+            else:
+                table.append(f"    shld {field} + {i}")
+    table.extend(["profile_sp: lxi sp, 0", "    ei", "    jmp profile_done"])
     (OUT / "scanlines.asm").write_text("\n".join(table) + "\n", encoding="ascii")
 
 

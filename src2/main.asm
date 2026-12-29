@@ -65,6 +65,20 @@ far_pose:   .byte 0
 pass_tick:  .byte 0
 shown_travel: .word 0
 shown_section: .byte 127
+shown_blast: .byte 0
+blast:      .byte 0
+sky_shift:  .byte 0
+gate:       .byte 0
+scene_step: .byte 255
+old_left:   .word 0
+old_right:  .word 0
+next_sky:   .byte 0
+next_gate:  .byte 0
+left_art:   .word 0
+left_pos:   .word 0
+right_art:  .word 0
+right_pos:  .word 0
+last_profile: .word 255
             .align 256
             .loop 21
                 .byte 0
@@ -319,6 +333,20 @@ project:
             lda cars_pending
             ora a
             cnz paint_cars
+            lda sky_dirty
+            ora a
+            jz town_done
+            push b
+            push d
+            push h
+            xra a
+            sta map_two
+            out 0x11
+            call panorama
+            pop h
+            pop d
+            pop b
+town_done:
             mvi a, 34
             sta map_two
             out 0x11
@@ -341,6 +369,8 @@ foreground_ready:
             xra a
             sta map_two
             out 0x11
+            lda blast
+            sta shown_blast
             lda player
             sta shown_player
             lhld offset
@@ -427,6 +457,7 @@ draw_cars:
             lda far_y
             mov l, a
             shld next_far
+            call collision
             lda next_scroll
             mov b, a
             mvi a, 95
@@ -463,8 +494,12 @@ await_band:
             jc commit_cars
             ; A long preceding pass can put us in the next upper border.
             ; Use that window only if we need no new port-3 latch.
-            cpi 175
+            cpi 180
             jc band_busy
+            cpi 201
+            jnc check_scroll
+            call scene_pending
+            jnz band_busy
 check_scroll:
             lda next_scroll
             mov c, a
@@ -550,7 +585,7 @@ protected:
             mov b, a
             mvi a, 72
             sub b
-            sta clear_col + 1
+            sta old_bottom
             lda next_scroll
             sta scroll
             cma
@@ -585,24 +620,11 @@ erase_player:
             dcr a
 clear_start:
             mov h, a
-            mvi c, 2
-clear_plane:
+            lda old_bottom
+            mov l, a
             mvi b, 6
-clear_col:
-            mvi l, 72
-            xra a
-            .loop 22
-                mov m, a
-                inr l
-            .endloop
-            inr h
-            dcr b
-            jnz clear_col
-            mov a, h
-            adi 26
-            mov h, a
-            dcr c
-            jnz clear_plane
+            mvi a, 22
+            call clear_rect
 draw_traffic:
             xra a
             sta map_two
@@ -661,6 +683,8 @@ full_traffic:
 fleet_sprite:
             jmp map_vehicle
 sprite:
+            call erase_size
+            jnc clear_rect
             mvi b, 128
 sprite_table:
             add a
@@ -1026,6 +1050,7 @@ traffic_positions:
             call traffic_column
             mov c, a
             lda next_pose
+            ani 31
             ora c
             sta next_pose
             ret
@@ -1040,6 +1065,7 @@ far_position:
             call traffic_column
             mov c, a
             lda next_far_pose
+            ani 31
             ora c
             sta next_far_pose
             ret
@@ -1066,6 +1092,8 @@ map_vehicle:
             mov c, a
             mov b, e
             mov a, e
+            cpi 149
+            jz map_blast
             cpi 224
             jz map_coupe
             cpi 143
@@ -1087,6 +1115,10 @@ vehicle_page:
             ret
 map_coupe:
             mvi a, 128
+            jmp map_effect
+map_blast:
+            mvi a, 64
+map_effect:
             sta map_two
             out 0x11
             mov a, c
@@ -1267,7 +1299,7 @@ check_vertical:
             jnz erase_player
             jmp draw_traffic
 vertical_delta:
-            lda clear_col + 1
+            lda old_bottom
             mov l, a
             lda scroll
             add l
@@ -1283,7 +1315,7 @@ check_slot:
             ral
             in 9
             ral
-            cpi 68
+            cpi 59
             rnc
             xra a
             sta map_one
@@ -1296,9 +1328,35 @@ early_cars:
             ral
             in 9
             ral
-            cpi 175
+            cpi 180
             jc await_horizon
+            cpi 201
+            jnc paint_cars
+            call scene_pending
+            jnz await_horizon
             jmp paint_cars
+scene_pending:
+            lda phase
+            ani 7
+            cpi 3
+            jnc compare_scene
+            xra a
+            ret
+compare_scene:
+            ; Consecutive gantry steps have no shoulder sprites to repaint.
+            lda gate
+            ora a
+            jz compare_props
+            mov b, a
+            lda next_gate
+            cmp b
+            ret
+compare_props:
+            lda scene_step
+            mov b, a
+            lda hill_step
+            cmp b
+            ret
 paint_cars:
             xra a
             sta cars_pending
@@ -1306,6 +1364,7 @@ paint_cars:
             push d
             push h
             call await_band
+            call decorate
             pop h
             pop d
             pop b
@@ -1372,6 +1431,34 @@ player_ready:
 load_profile:
             lda phase
             ani 4
+            mov b, a
+            lda hill_step
+            mov c, a
+            lhld last_profile
+            cmp l
+            jnz profile_changed
+            mov a, b
+            cmp h
+            rz
+profile_changed:
+            ; The generated 31 POP/SHLD pairs take under five PIT units.
+            lxi h, 0
+            dad sp
+            shld profile_sp + 1
+profile_window:
+            mvi a, 0x80
+            out 8
+            in 9
+            ral
+            in 9
+            ral
+            cpi 6
+            jc profile_window
+            mov h, b
+            mov l, c
+            shld last_profile
+            lda phase
+            ani 4
             rrc
             rrc
             ori 66
@@ -1386,40 +1473,343 @@ load_profile:
             mov a, h
             ori 128
             mov h, a
-            lxi d, destinations
-            .loop 40
-                mov a, m
-                stax d
-                inx h
-                inr e
+            jmp read_profile
+profile_done:
+            xra a
+            sta map_two
+            out 0x11
+            lda next_sky
+            mov b, a
+            lda sky_shift
+            xra b
+            sta sky_dirty
+            ret
+
+; A hit during the closest approach replaces the traffic car until
+; the next pass. Reuse the four shift combinations for blast poses.
+collision:
+            lda hill_step
+            ani 15
+            sui 11
+            cpi 4
+            jnc no_hit
+            mov b, a
+            lda blast
+            ora a
+            jnz exploding
+            mov a, b
+            ora a
+            rnz
+            lda offset
+            adi 40
+            mov e, a
+            mvi d, 0
+            lxi h, player_positions
+            dad d
+            mov a, m
+            adi 20
+            mov c, a
+            lda next_traffic + 1
+            .loop 3
+                add a
             .endloop
-            mov a, m
-            sta next_scroll
-            inx h
-            mov a, m
-            sta next_ceiling
-            inx h
-            mov a, m
-            sta heading
-            inx h
-            mov a, m
-            sta bend
-            lxi d, traffic_y
-            .loop 8
-                inx h
-                mov a, m
-                stax d
-                inx d
-            .endloop
+            adi 16 + 24
+            sub c
+            cpi 49
+            rnc
+exploding:
+            ; Lift the plume above the player's roof. The pickup's narrow
+            ; lane gap needs one more column clear of the distant car.
+            lhld next_traffic
+            mov a, l
+            adi 16
+            mov l, a
+            lda hill_step
+            ani 48
+            cpi 16
+            jnz plume_ready
+            inr h
+plume_ready:
+            shld next_traffic
+            mov a, b
+            inr a
+            sta blast
+            mov a, b
+            rrc
+            rrc
+            rrc
+            ori 134
+            sta next_pose
+            mvi a, 149
+            sta near_kind
+            ret
+no_hit:
+            xra a
+            sta blast
+            ret
+
+decorate:
+            lda scene_step
+            cpi 255
+            jz scene_due
+            lda phase
+            ani 7
+            cpi 3
+            rc
+scene_due:
+            lda hill_step
+            mov b, a
+            lda scene_step
+            cmp b
+            rz
+            mov a, b
+            sta scene_step
+            lhld old_left
+            call clear_prop
+            lhld old_right
+            call clear_prop
+            lda next_gate
+            mov b, a
+            lda gate
+            cmp b
+            cnz draw_gate
+            mvi a, 128
+            sta map_two
+            out 0x11
+            lhld left_pos
+            shld old_left
+            xchg
+            lhld left_art
+            call draw_prop
+            lhld right_pos
+            shld old_right
+            xchg
+            lhld right_art
+            call draw_prop
             xra a
             sta map_two
             out 0x11
             ret
 
+draw_gate:
+            mov a, b
+            sta gate
+            cpi 2
+            jz finish_gate
+            mvi a, 64
+            sta map_one
+            out 0x10
+            mov a, b
+            ora a
+            cz 0x9a00
+            cnz 0x9200
+            jmp gate_done
+finish_gate:
+            mvi a, 66
+            sta map_one
+            out 0x10
+            call 0x9500
+gate_done:
+            xra a
+            sta map_one
+            out 0x10
+            ret
+
+clear_prop:
+            mov a, h
+            ora a
+            rz
+            mvi b, 3
+            mvi a, 16
+            jmp clear_rect
+
+; Only a car emerging over the crest needs the clipped erase program.
+erase_size:
+            mov b, a
+            sui 5
+            mov c, a
+            mov a, b
+            cpi 9
+            mvi a, 16
+            jz erase_full
+            mvi a, 22
+            jnc erase_full
+            mov a, b
+            cpi 7
+            mvi a, 6
+            jz erase_small
+            mvi a, 10
+erase_small:
+            mov e, a
+            lda ceiling
+            sub l
+            cmp e
+            mov a, b
+            rc
+            mov a, e
+erase_full:
+            mov b, c
+            ora a
+            ret
+
+old_bottom: .byte 72
+; HL points at the bottom row, A = even height, B = columns.
+clear_rect:
+            mov d, h
+            add l
+            mov e, a
+            sub l
+            rrc
+            mov c, a
+            lxi h, push_end
+            mov a, l
+            sub c
+            mov l, a
+            jnc push_page
+            dcr h
+push_page:
+            shld push_start + 1
+            lxi h, 0
+            dad sp
+            shld restore_sp + 1
+            xchg
+            lxi d, 0
+            mov c, b
+            ; Never mask the IRQ pulse. Allow one 256-cycle unit per
+            ; column on both planes, including the stack restore.
+            mov a, b
+            add a
+            sta clear_budget + 1
+clear_window:
+            mvi a, 0x80
+            out 8
+            in 9
+            ral
+            in 9
+            ral
+clear_budget:
+            cpi 12
+            jc clear_window
+            di
+clear_column:
+            sphl
+push_start:
+            jmp push_end
+            .loop 11
+                push d
+            .endloop
+push_end:
+            inr h
+            dcr b
+            jnz clear_column
+            mov a, h
+            sub c
+            cpi 192
+            jnc restore_sp
+            adi 32
+            mov h, a
+            mov b, c
+            jmp clear_column
+restore_sp:
+            lxi sp, 0
+            ei
+            ret
+draw_prop:
+            mov a, d
+            ora a
+            rz
+            lxi b, prop_table
+            mov a, l
+            cpi 24
+            jc prop_local
+            lxi b, 0xf600 - 24
+prop_local:
+            dad b
+            mov c, m
+            inx h
+            mov b, m
+            push b
+            mov h, d
+            mov d, e
+            ret
+
+; Two pre-shifted town strips provide four-pixel horizontal steps.
+sky_dirty:  .byte 0
+panorama:
+            lda next_sky
+            mov b, a
+            ; After the skyline scans out, use the slack before the IRQ.
+            mvi a, 0x80
+            out 8
+            in 9
+            ral
+            in 9
+            ral
+            cpi 90
+            jc sky_scanned
+            cpi 210
+            rc
+            jmp sky_late
+sky_scanned:
+            cpi 50
+            jnc sky_due
+sky_late:
+            lda gate
+            ora a
+            rnz
+            lda sky_shift
+            sub b
+            adi 4
+            cpi 9
+            rc
+            lda phase
+            ani 7
+            cpi 6
+            rc
+sky_due:
+            xra a
+            sta sky_dirty
+            mov a, b
+            sta sky_shift
+            rrc
+            rrc
+            rrc
+            ani 31
+            ori 128
+            mov d, a
+            mov a, b
+            ani 4
+            lxi h, 0xd800
+            jz sky_source
+            lxi h, 0xda00
+sky_source:
+            mvi a, 34
+            sta map_one
+            out 0x10
+            mvi b, 32
+sky_copy:
+            mvi e, 130
+            .loop 16
+                mov a, m
+                stax d
+                inx h
+                inr e
+            .endloop
+            inr d
+            mov a, d
+            ani 159
+            mov d, a
+            dcr b
+            jnz sky_copy
+            xra a
+            sta map_one
+            out 0x10
+            ret
+
 ; Keep physical rows 190..255 black. Change only the overlay rows
 ; crossing the boundary, after erasing the old traffic footprint.
 dashboard_edge:
-            lda clear_col + 1
+            lda old_bottom
             sui 6
             mov d, a
             lda scroll
