@@ -11,6 +11,20 @@ shown_phase: .byte 0
 waits:      .word 0
 ticks:      .byte 0
 shown_writes: .word 0
+; Fixed entry and state addresses used by the eight generated row loops.
+            jmp changed_row
+phase:      .byte 0
+previous:
+            .loop 64
+                .byte 64
+            .endloop
+.if previous != 0x115
+            .error "row loop ABI moved"
+.endif
+player:     .byte 255
+traffic:    .word 0
+traffic_pose: .byte 0
+direction:  .byte 0
 
 start:
             di
@@ -30,8 +44,8 @@ clear:
             inx h
             cmp h
             jnz clear
-            ; Leave $a000..$dfff for executable transition banks.
-            lxi h, 0xc000
+            ; Both overlay bits set select black outside the track.
+            lxi h, 0xa000
 blank:
             mov a, l
             sui 66
@@ -50,6 +64,7 @@ sync:
             ora a
             jz sync
             lxi h, 0
+            lxi b, 0
             jmp project
 road_idle:
             ; Do not count a polling pass as a frame when motion has stopped.
@@ -62,6 +77,11 @@ road_idle:
             lda steer
             mov b, a
             lda offset
+            cmp b
+            jnz frame
+            lda direction
+            mov b, a
+            lda player
             cmp b
             jz road_idle
 frame:
@@ -126,7 +146,13 @@ same_bend:
             ral
             sbb a
             mov h, a
-            shld curvature + 1
+            lxi b, 0
+            mov a, c
+            sub l
+            mov c, a
+            mov a, b
+            sbb h
+            mov b, a
             dad h
             dad h
             dad h
@@ -134,62 +160,80 @@ same_bend:
             dad h
             dad d
 project:
+.if AUDIT
             xra a
             sta writes
             sta writes + 1
-            shld slope
+.endif
+            xchg
             lxi h, 0x8000
-            shld center
+            mvi a, 32
+            out 0x10
+            call 0xa800
+            mvi a, 33
+            out 0x10
+            call 0xa800
+            mvi a, 34
+            out 0x10
+            call 0xa800
+            mvi a, 35
+            out 0x10
+            call 0xa800
             xra a
-row:
-            sta depth
-            mov e, a
-            mvi d, 0
-            ani 7
-            cz select_bank
-            lxi h, paint
-            dad d
+            out 0x10
+            mvi a, 32
+            out 0x11
+            call 0xa800
+            mvi a, 33
+            out 0x11
+            call 0xa800
+            mvi a, 34
+            out 0x11
+            call 0xa800
+            mvi a, 35
+            out 0x11
+            call 0xa800
+            xra a
+            out 0x11
+            call draw_cars
+            lhld offset
+            shld shown_x
             lda phase
-            sub m
-            ; Use paint - phase, including the borrow into bit 3.
-            cma
-            inr a
-            ani 8
-            ; Cache the quantized center and paint bit, never the pixels.
-            rrc
-            rrc
-            rrc
-            mov c, a
-            lda center + 1
-            ani 254
-            ora c
-            lxi h, previous
-            dad d
-            cmp m                   ; previous projection key, not VRAM
-            jz next_row
-            mov b, a
+            sta shown_phase
+.if AUDIT
+            lhld writes
+            shld shown_writes
+.endif
+            lhld renders
+            inx h
+            shld renders
+            jmp road_idle
+
+changed_row:
+            push b
+            push d
             mov c, m
             mov m, a
-            ; Each page contains eight poses x 16 old displacement/paint keys.
+            rlc
+            mov d, a
             ani 254
-            mov l, a
+            mov b, a
             mov a, c
-            sub l
+            rlc
+            sub b
             adi 6
             add a
             mov c, a
-            mov a, b
+            mov a, d
             rrc
             rrc
             rrc
             ani 224
             ora c
             mov b, a
-            lxi h, beam
-            dad d
-            mov c, m
-            call safe
-            mov a, e
+            mov a, l
+            sui <previous
+            mov e, a
             ani 7
             ori 160
             mov h, a
@@ -201,52 +245,27 @@ row:
             cma
             adi 130
             mov l, a
-            lda center + 1
+            mov a, d
             rrc
             rrc
             rrc
             ani 31
             mov d, a
             call dispatch
+.if AUDIT
             lhld writes
             dad b
             shld writes
-next_row:
-            lhld slope
-            xchg
-            lhld center
-            dad d
-            shld center
-            xchg
-curvature:
-            lxi d, 0
-            mov a, l
-            sub e
-            mov l, a
-            mov a, h
-            sbb d
-            mov h, a
-            shld slope
-            lda depth
-            inr a
-            cpi 64
-            jnz row
-            xra a
-            out 0x11
-            lhld offset
-            shld shown_x
-            lda phase
-            sta shown_phase
-            lhld writes
-            shld shown_writes
-            lhld renders
-            inx h
-            shld renders
-            jmp road_idle
+.endif
+            pop d
+            pop b
+            ret
 
 dispatch:
             push b
+.if AUDIT
             lxi b, 0
+.endif
             ret
 
 select_bank:
@@ -269,8 +288,179 @@ second_disk:
             out 0x11
             ret
 
-; PIT 2 counts down in 128-tick units. Exclude 20 units before the
-; target line (including dispatch and IRQ time) and 12 after it.
+; Map only $8000..$9fff for the car routines. The road remains on display
+; while ordinary writes reach the two now-unmapped overlay planes.
+draw_cars:
+            lda direction
+            sta next_player
+            lda phase
+            adi 68
+            mov b, a
+            ani 124
+            rrc
+            rrc
+            mov e, a
+            mvi d, 0
+            lxi h, depths
+            dad d
+            mov e, m
+            lxi h, previous
+            dad d
+            mov a, m
+            add a
+            mov c, a
+            mov a, e
+            rrc
+            rrc
+            ani 63
+            add e
+            adi 8
+            mov d, a
+            mov a, b
+            ora a
+            mov a, c
+            jm right_lane
+            sub d
+            jmp traffic_x
+right_lane:
+            add d
+traffic_x:
+            mov c, a
+            mov a, e
+            mvi b, 3
+            cpi 10
+            jc sized
+            inr b
+            cpi 24
+            jc sized
+            inr b
+            cpi 40
+            jc sized
+            inr b
+sized:
+            mov a, b
+            sta next_pose
+            sui 3
+            add a
+            add a
+            mov d, a
+            mov a, c
+            sub d
+            rrc
+            rrc
+            rrc
+            ani 31
+            ori 160
+            mov h, a
+            mvi a, 124
+            sub e
+            mov l, a
+            shld next_traffic
+            xchg
+            lhld traffic
+            lda next_player
+            mov c, a
+            lda player
+            cmp c
+            jnz repaint
+            mov a, h
+            cmp d
+            jnz moved_car
+            mov a, l
+            cmp e
+            rz
+moved_car:
+            call intersects
+            jc repaint
+            xchg
+            call intersects
+            jc repaint
+            mvi a, 0
+            sta redraw_player
+            mvi c, 150
+            jmp protected
+intersects:
+            mov a, h
+            sui 171
+            cpi 8
+            jnc separate
+            mov a, l
+            cpi 96
+            ret
+separate:
+            ora a
+            ret
+repaint:
+            mvi a, 1
+            sta redraw_player
+            mvi c, 194
+protected:
+            call safe
+            mvi a, 64
+            out 0x10
+            lhld traffic
+            mov a, h
+            ora a
+            jz new_car
+            lda traffic_pose
+            adi 4
+            call sprite
+new_car:
+            lda next_player
+            mov c, a
+            lda player
+            cmp c
+            jz draw_traffic
+            lxi h, 0xae48
+            mvi c, 2
+clear_plane:
+            mvi b, 5
+clear_col:
+            mvi l, 72
+            xra a
+            .loop 22
+                mov m, a
+                inr l
+            .endloop
+            inr h
+            dcr b
+            jnz clear_col
+            mvi h, 0xce
+            dcr c
+            jnz clear_plane
+draw_traffic:
+            lhld next_traffic
+            shld traffic
+            lda next_pose
+            sta traffic_pose
+            call sprite
+            lda redraw_player
+            ora a
+            jz cars_done
+            lxi h, 0xae48
+            lda next_player
+            sta player
+            call sprite
+cars_done:
+            xra a
+            out 0x10
+            ret
+sprite:
+            add a
+            mov c, a
+            mvi b, 128
+            ldax b
+            mov e, a
+            inr c
+            ldax b
+            mov d, a
+            push d
+            mov d, l
+            mvi b, 0
+            ret
+
+; PIT 2 in 128-tick units. Wait for the beam to pass the whole car band
+; or allow 40 units before the horizon (84 when redrawing the player).
 safe:
             mvi a, 0x80
             out 8
@@ -278,9 +468,9 @@ safe:
             ral
             in 9
             ral
-            sub c
-            adi 12
-            cpi 33
+            cpi 55
+            rc
+            cmp c
             rnc
             lhld waits
             inx h
@@ -321,7 +511,7 @@ init:
 coast:
             mov a, c
             ora a
-            jz done
+            jz straight
             dcr c
             jmp advance
 brake:
@@ -335,7 +525,7 @@ advance:
             mov a, c
             sta speed
             ora a
-            jz done
+            jz straight
             lhld travel
             add l
             mov l, a
@@ -348,19 +538,27 @@ moved:
             cpi 16
             jz left
             cpi 64
-            jnz done
+            jnz straight
+            mvi a, 2
+            sta direction
             lda steer
             cpi 216
             jz done
             dcr a
             jmp store
 left:
+            mvi a, 1
+            sta direction
             lda steer
             cpi 40
             jz done
             inr a
 store:
             sta steer
+            jmp done
+straight:
+            xra a
+            sta direction
 done:
             pop h
             pop b
@@ -397,19 +595,17 @@ color:
 initialized:
             ret
 
-palette:    .byte 42,14,0,0,42,14,0,0,155,255,0,0,155,255,0,0
+palette:    .byte 42,14,255,255,15,15,0,0,155,255,255,255,15,15,0,0
 bends:      .byte 0,1,2,3,4,3,2,1,0,-1,-2,-3,-4,-3,-2,-1
 offset:     .byte 0
 bend:       .byte 0
-phase:      .byte 0
-depth:      .byte 0
-slope:      .word 0
-center:     .word 0
+depths:     .byte 4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19
+            .byte 21,24,26,28,30,32,34,36,38,40,42,45,48,51,54,57
+next_traffic: .word 0
+next_pose:  .byte 0
+next_player: .byte 0
+redraw_player: .byte 0
 writes:     .word 0
-previous:
-            .loop 64
-                .byte 128
-            .endloop
 
 load_banks:
             lxi h, load_0
@@ -431,6 +627,13 @@ load_next:
             jnz load_next
             xra a
             out 0x11
+            mvi a, 64
+            out 0x10
+            lxi h, drivers_load
+            call fdd_load
+            jc disk_error
+            xra a
+            out 0x10
             ret
 disk_error:
             mvi a, 0x88
@@ -455,4 +658,4 @@ mem_copy:
             jnz mem_copy
             ret
 .include "os/v6_fdd.asm"
-.include "build/scanlines.asm"
+.include "scanlines.asm"

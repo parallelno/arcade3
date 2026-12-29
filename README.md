@@ -21,7 +21,7 @@ machine. It installs the pinned Arcade1/Arcade2 toolchain under `tools\local`
 and `.venv`: GNU Make, v6clang, v6asm/v6fdd, v6gel, Salvador, the emulators
 and managed Python. No sibling checkout or video is needed to build.
 
-## Road-only experiment (`src2`)
+## Road and two-plane car experiment (`src2`)
 
 ```powershell
 .\make.cmd road       # build\road.fdd, road.rom and road.lst
@@ -30,8 +30,10 @@ and managed Python. No sibling checkout or video is needed to build.
 ```
 
 Hold **Up** to accelerate, release to coast, **Down** to brake, and
-**Left / Right** to steer while moving. The only display is the 256 x 64
-road strip. There are no cars, skyline, dashboard, sound or backbuffer.
+**Left / Right** to steer the red car while moving. One white traffic car
+approaches in four sizes and returns in the opposite lane after each pass.
+This is a 256 x 64 rendering experiment, without collisions, skyline,
+dashboard, sound or backbuffer.
 Boot the floppy, not the ROM: it loads executable code onto two RAM disks.
 
 `src2\bake.py` compares the old and new road shapes **at build time**.
@@ -39,24 +41,30 @@ For each of 64 depths it handles four two-pixel alignments, both paint
 states and relative shifts from -6 to +6 pixels. The renderer remembers
 only the previous center and paint bit per row. Unchanged rows are skipped.
 Otherwise the old and new keys select a sequence of calls to resident
-`MVI M,nn` routines. Only changed bytes are written; there are no pixel
+`MVI M,nn` routines. Only changed road bytes are written; there are no road pixel
 reads, bitmap templates or runtime VRAM comparisons.
 
 `PATCH0.BIN` through `PATCH7.BIN` each cover eight rows. Four banks per
 disk map at `$A000..$DFFF`, so the road uses `$8000` and `$E000` for direct
-screen writes. The CPU executes the transition sequences in place. The
-first IRQ starts PIT 2. Before each changed row the renderer checks the
-beam in 128-tick units and waits if necessary. This protects individual
-scanlines, not an atomic swap of the entire road. At rest the renderer idles.
+screen writes. Each bank runs an unrolled eight-row loop with baked paint
+offsets, keeping center, slope and slope increment in HL, DE and BC.
+The road no longer waits for the beam, so a refresh can show a partially
+updated road line.
+
+After the road pass, `DRIVERS.BIN` maps at `$8000` and draws both cars into
+`$A000` and `$C000`. The two overlay bits select transparent, white, red or
+black independently of the underlying road. The player is masked over
+traffic. PIT 2 protects car erasure and drawing together, checking beam
+position in 128-tick units. Unchanged cars need no redraw.
 
 At maximum speed, alternating steering every 200 refreshes for 1,200
-refreshes, v6emul measured **1,132 renders / 71,884,788 CPU cycles = 47.24 fps**
-at 3 MHz, up from 30.67 fps with VRAM comparisons and 20.87 fps with full
-spans. This includes IRQs, beam waits and store counting. Across 64 sampled
-frames, stores exactly matched changed VRAM bytes (203.7 per frame on average).
-The test also checks both disks before and after driving and compares live
-scanlines against adjacent projections. This is not a
-like-for-like benchmark of the full game below.
+refreshes, v6emul measured **1,200 renders / 71,884,800 CPU cycles = 50.08 fps**
+at 3 MHz with both cars. This is the display refresh limit, including waits,
+not an estimate of available CPU headroom. The guarded road-only version
+averaged 47.24 fps. `road-test` checks completed road and overlay pixels,
+live car scanout and both RAM disks. It then runs a separate instrumented
+build under `build\audit` to compare road stores with actual changed bytes.
+The release build omits store counting.
 
 ## Drive
 

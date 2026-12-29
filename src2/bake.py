@@ -5,9 +5,11 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from race import PAINT, road_rows
+from PIL import Image
+from race import PAINT, SRC, coupe, road_rows
 
-OUT = Path("build")
+AUDIT = "--audit" in sys.argv
+OUT = Path("build/audit" if AUDIT else "build")
 ASM = Path("tools/local/v6asm/target/release/v6asm.exe")
 
 
@@ -60,13 +62,15 @@ def store_code(piece):
                 code.append("    r" + outside)
             else:
                 code.append(f"    j{outside} @second")
-        code.extend([f"    mvi m, {value}", "    inr c"])
+        code.append(f"    mvi m, {value}")
+        if AUDIT:
+            code.append("    inr c")
         if not i and len(values) == 2:
             code.append("@second:")
     return code + ["    ret"]
 
 
-def bank_code(entries, addresses):
+def bank_code(entries, addresses, bank):
     # Reuse common endings by jumping into already emitted call sequences.
     code, tails = [], {}
     for sequence in sorted(set(entries) - {()}, key=lambda seq: (-len(seq), seq)):
@@ -80,10 +84,65 @@ def bank_code(entries, addresses):
             tails[tail] = label
             op = "jmp" if len(tail) == 1 else "call"
             code.extend([label + ":", f"    {op} {addresses[piece]}"])
-    return [".org 0xa000", *("    .word " + tails.get(seq, "0") for seq in entries), *code]
+    # HL = center, DE = slope, BC = slope increment. The phase subtraction
+    # is reversed so bit 3 of phase + 7 - paint is the desired marking bit.
+    rows = []
+    for z in range(bank * 8, bank * 8 + 8):
+        rows.extend(["    lda 0x114", f"    adi {(7 - PAINT[z]) & 255}",
+                     "    rrc", "    rrc", "    rrc", "    rrc", "    mov a, h", "    rar",
+                     "    push h", f"    lxi h, {0x115 + z}", "    cmp m", "    cnz 0x111",
+                     "    pop h", "    dad d", "    xchg", "    dad b", "    xchg"])
+    return [".org 0xa000", *("    .word " + tails.get(seq, "0") for seq in entries),
+            *rows, "    ret", *code]
+
+
+def cars():
+    with Image.open(SRC.parent / "ref" / "Pixel Art Sports Car Turning Sprite Sheet.png") as sheet:
+        straight, left = (coupe(sheet, i).crop((0, 0, 40, 22)) for i in (0, 1))
+    hero = [straight, left, left.transpose(Image.Transpose.FLIP_LEFT_RIGHT)]
+    traffic = [straight.resize(size, Image.Resampling.NEAREST)
+               for size in ((8, 6), (16, 10), (24, 16), (32, 22))]
+    for i, image in enumerate(hero + traffic):
+        body = 2 if i < 3 else 1
+        colors = [3, 3, body, 3, 2, 3, 1, 1, 1, 1, 1, 1, 1, body, 1, 2, 0]
+        yield image.point(colors + [0] * (256 - len(colors)))
+
+
+def car_code():
+    # Byte-aligned traffic is drawn first. Masked player pixels go on top.
+    sprites = list(cars())
+    code = [".org 0x8000", "    .word " + ", ".join(f"car_{i}" for i in range(11))]
+    for index, sprite in enumerate(sprites + sprites[3:]):
+        code.append(f"car_{index}:")
+        for plane, bit in enumerate((2, 1)):
+            if plane:
+                code.extend(["    mov a, h", f"    adi {33 - sprite.width // 8}", "    mov h, a"])
+            for x in range(0, sprite.width, 8):
+                if x:
+                    code.append("    inr h")
+                code.append("    mov l, d")
+                for y in reversed(range(sprite.height)):
+                    pixels = [sprite.getpixel((x + j, y)) for j in range(8)]
+                    mask = sum(128 >> j for j, p in enumerate(pixels) if not p)
+                    value = sum(128 >> j for j, p in enumerate(pixels) if p & bit)
+                    if index >= 7:
+                        code.append("    mov m, b")
+                    elif index < 3 and mask:
+                        if mask != 255:
+                            code.extend(["    mov a, m", f"    ani {mask}"])
+                            if value:
+                                code.append(f"    ori {value}")
+                            code.append("    mov m, a")
+                    else:
+                        code.append(f"    mvi m, {value}" if value else "    mov m, b")
+                    if y:
+                        code.append("    inr l")
+        code.append("    ret")
+    return code
 
 
 def bake():
+    OUT.mkdir(exist_ok=True)
     rows = list(road_rows())
     banks = [[] for _ in range(8)]
     init = ["initial_road:", "    mvi c, 255"]
@@ -119,11 +178,16 @@ def bake():
     end = len(raw) - 2 * len(pieces)
     addresses = dict(zip(pieces, struct.unpack_from(f"<{len(pieces)}H", raw, end)))
     (OUT / "STORES.BIN").write_bytes(raw[:end])
-    table = ["paint: .byte " + ", ".join(map(str, PAINT)),
-             "beam: .byte " + ", ".join(str(110 - 3 * z // 4) for z in range(64))]
+    actors = assemble("DRIVERS", car_code())
+    if len(actors) > 8192:
+        raise ValueError("Car code exceeds $8000..$9fff")
+    (OUT / "DRIVERS.BIN").write_bytes(actors + bytes(len(actors) % 2))
+    table = ['drivers_name: .text "DRIVERS BIN"',
+             f"drivers_load: .word drivers_name, 0x8000, {len(actors) + len(actors) % 2}",
+             "    .byte 0"]
     for bank, entries in enumerate(banks):
         name = f"PATCH{bank}"
-        data = assemble(name, bank_code(entries, addresses))
+        data = assemble(name, bank_code(entries, addresses, bank))
         if len(data) > 16384:
             raise ValueError(f"{name} exceeds executable window: {len(data)}")
         (OUT / (name + ".BIN")).write_bytes(data + bytes(len(data) % 2))
@@ -133,7 +197,7 @@ def bake():
     init.append("    ret")
     for count in range(32, 0, -1):
         init.extend([f"fill_{count}:", "    mov m, c", "    inr h"])
-    table.extend([".align 4096", 'stores: .incbin "build/STORES.BIN"',
+    table.extend([".align 4096", f'stores: .incbin "{OUT.as_posix()}/STORES.BIN"',
                   ".if stores != 0x2000", '    .error "transition target base moved"', ".endif",
                   *init, "    ret"])
     (OUT / "scanlines.asm").write_text("\n".join(table) + "\n", encoding="ascii")
