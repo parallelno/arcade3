@@ -34,7 +34,7 @@ def profile(request, key, state, screen):
         address, ("road_idle", "frame", "draw_cars", "await_horizon", "commit_cars", "irq"))
     foreground, ready = map(address, ("wait_foreground", "foreground_ready"))
     turning, prepare, morph = map(address, ("turning", "load_profile", "morph"))
-    car_helpers = address("check_far")
+    car_helpers = address("traffic_positions")
     rng = random.Random(8080)
     samples = waiting = polling = elapsed = last = 0
     start = previous = state()[0]
@@ -184,11 +184,9 @@ def check(sock, stream):
             ridge = road_depth(0, t, phase)
             y = (2 * (z - ridge) if z < ridge else
                  next(i for i in range(64) if road_depth(i, t, phase) >= z))
-            section = (t - 16 - (phase % 8 < 4) - max(0, y)//4) % 128
-            n = (4, 3, 2, 3)[section//32]
-            half = round((12 + 2*z) * (n+2) / 5)
-            side = min(84, round(half*(n-1)/n)) * (1 if vehicle & 1 else -1)
-            x = (center(z, offset, bend, t, phase) + side + 4 - car.width//2) & ~7
+            ground = road_depth(max(0, y+5), t, phase)
+            mid = center(ground, offset, bend, t, phase) & ~1
+            x = mid + (2 if vehicle & 1 else -2) * round(pitches[ground]/4) - car.width//2
             visible = max(0, min(car.height, 6 + y))
             if visible:
                 image.paste(car.crop((0, 0, car.width, visible)), (x, 6 + y - visible))
@@ -271,6 +269,21 @@ def check(sock, stream):
 
     verify_banks()
     rows = {n: list(road_rows(n)) for n in (2, 3, 4)}
+    pitches = []
+    for z in range(64):
+        # A continuing lane must have identical asphalt and dividers on
+        # both sides of a junction, in either direction of travel.
+        pitch = rows[2][z*8].tobytes().count(8) // 2
+        pitches.append(pitch)
+        for n in (2, 3):
+            for pose in range(8):
+                line = rows[n][z*8+pose].tobytes()
+                wider = rows[n+1][z*8+pose].tobytes()
+                left, right = line.index(8), line.rindex(8)+1
+                assert right-left == n*pitch
+                # A new divider straddles the former curb.
+                margin = (1 + z//11 + 1)//2
+                assert line[left+margin:right-margin] == wider[left+margin:right-margin], (n, z, pose)
     writes = []
     verify(parked=True)
     assert state()[1] == 0
@@ -326,6 +339,7 @@ def check(sock, stream):
     captures = {}
     capture_steps = (32, 48, 80, 96)
     traffic_steps = (109, 13, 45, 93, 125, 29)
+    junction_steps = (118, 22, 54, 86)
     horizons = set()
     vanishing_points = set()
     car_box = (104, 159, 152, 187)
@@ -368,7 +382,7 @@ def check(sock, stream):
         assert all(scan.getpixel((x, 189))[:3] != (0, 0, 0) for x in range(256))
         assert not scan.crop((0, 190, 256, 256)).convert("RGB").getbbox()
         image = scan.crop((0, 121, 256, 195))
-        if t in capture_steps or t in traffic_steps:
+        if t in capture_steps or t in traffic_steps or t in junction_steps:
             captures[t] = scan.crop((0, 0, 256, 195))
         samples.append((len(poses) - 1, bytes(colors[g] if r in (0, 224) else 0
                                             for r, g, _, _ in image.get_flattened_data())))
@@ -389,6 +403,10 @@ def check(sock, stream):
     for i, t in enumerate(traffic_steps):
         traffic_strip.paste(captures[t].crop((0, 84, 256, 192)), (256*(i%3), 108*(i//3)))
     traffic_strip.resize((1536, 432), Image.Resampling.NEAREST).save(BUILD / "traffic.png")
+    junctions = Image.new("RGB", (512, 216))
+    for i, t in enumerate(junction_steps):
+        junctions.paste(captures[t].crop((0, 84, 256, 192)), (256*(i%2), 108*(i//2)))
+    junctions.resize((1024, 432), Image.Resampling.NEAREST).save(BUILD / "junctions.png")
     key(LEFT, False)
     key(RIGHT, True)
     previous_frame = verify()

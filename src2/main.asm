@@ -299,7 +299,7 @@ project:
             out 0x10
             lda cars_pending
             ora a
-            cnz paint_cars
+            cnz check_slot
             ; Long passes can span an IRQ. Service the bottom edge while
             ; both road banks are unmapped, before the last row scans.
             lda close_seam
@@ -309,10 +309,16 @@ project:
             sta map_two
             out 0x11
             call 0xa900
+            lda cars_pending
+            ora a
+            cnz check_slot
             mvi a, 33
             sta map_two
             out 0x11
             call 0xa900
+            lda cars_pending
+            ora a
+            cnz paint_cars
             mvi a, 34
             sta map_two
             out 0x11
@@ -412,22 +418,12 @@ draw_cars:
             xra a
             sta map_two
             out 0x11
-            mov a, b
-            ani 31
-            ori 160
-            mov h, a
+            call traffic_positions
             lda traffic_y
             mov l, a
             shld next_traffic
             mov a, b
-            rlc
-            rlc
-            rlc
-            ani 7
-            mov b, a
-            lda far_base
-            add b
-            mov h, a
+            call far_position
             lda far_y
             mov l, a
             shld next_far
@@ -534,11 +530,11 @@ moved_car:
             jmp protected
 intersects:
             lda player_column
-            sui 3
+            sui 4
             mov b, a
             mov a, h
             sub b
-            cpi 9
+            cpi 10
             jnc separate
             jmp vertical_intersection
 separate:
@@ -569,6 +565,7 @@ protected:
             call stationary_traffic
             jc new_car
             lda traffic_pose
+            ani 31
             adi 4
             call sprite
 new_car:
@@ -607,7 +604,7 @@ clear_col:
             dcr c
             jnz clear_plane
 draw_traffic:
-            mvi a, 128
+            xra a
             sta map_two
             out 0x11
             lda redraw_far
@@ -637,6 +634,7 @@ cars_done:
             ret
 draw_visible:
             mov a, d
+            ani 31
             cpi 5
             jnc fleet_sprite
             mov b, a
@@ -661,9 +659,7 @@ medium:
 full_traffic:
             mov a, d
 fleet_sprite:
-            add e
-            mvi b, 224
-            jmp sprite_table
+            jmp map_vehicle
 sprite:
             mvi b, 128
 sprite_table:
@@ -898,6 +894,7 @@ near_kind:  .byte 0
 far_y:      .byte 0
 next_far_pose: .byte 0
 far_kind:   .byte 0
+near_base:  .byte 0
 far_base:   .byte 0
 next_player: .byte 0
 redraw_player: .byte 0
@@ -1018,6 +1015,87 @@ hill_read:
 draw_pose:  .byte 0
 keep_traffic: .byte 0
 player_top: .byte 94
+; Each table nibble is a displacement in two-pixel units. The low
+; two position bits select a shifted pose in the vehicle directory.
+traffic_positions:
+            mov a, b
+            ani 15
+            mov c, a
+            lda near_base
+            add c
+            call traffic_column
+            mov c, a
+            lda next_pose
+            ora c
+            sta next_pose
+            ret
+far_position:
+            .loop 4
+                rrc
+            .endloop
+            ani 15
+            mov c, a
+            lda far_base
+            add c
+            call traffic_column
+            mov c, a
+            lda next_far_pose
+            ora c
+            sta next_far_pose
+            ret
+traffic_column:
+            rrc
+            rrc
+            mov c, a
+            ani 31
+            ori 160
+            mov h, a
+            mov a, c
+            rrc
+            ani 96
+            ret
+
+; Directories share the unused tails of three road pages on disk one.
+; The coupe has its own page on disk two.
+map_vehicle:
+            ani 31
+            mov c, a
+            mov a, d
+            ani 96
+            ora c
+            mov c, a
+            mov b, e
+            mov a, e
+            cpi 224
+            jz map_coupe
+            cpi 143
+            mvi a, 67
+            jz vehicle_page
+            mov a, e
+            cpi 238
+            mvi a, 128
+            jz vehicle_page
+            mvi a, 131
+vehicle_page:
+            sta map_one
+            out 0x10
+            mov a, c
+            call sprite_table
+            xra a
+            sta map_one
+            out 0x10
+            ret
+map_coupe:
+            mvi a, 128
+            sta map_two
+            out 0x11
+            mov a, c
+            call sprite_table
+            xra a
+            sta map_two
+            out 0x11
+            ret
+
 vertical_intersection:
             lda player_top
             cmp l
@@ -1049,11 +1127,11 @@ check_far:
             ret
 near_player:
             lda player_column
-            sui 2
+            sui 3
             mov b, a
             mov a, h
             sub b
-            cpi 9
+            cpi 10
             jnc separate
             jmp vertical_intersection
 erase_far:
@@ -1062,6 +1140,7 @@ erase_far:
             ora a
             rz
             lda far_pose
+            ani 31
             adi 4
             jmp sprite
 draw_far:
@@ -1093,11 +1172,11 @@ stationary_traffic:
             call vertical_intersection
             jnc keep_car
             lda player_column
-            sui 4
+            sui 5
             mov b, a
             mov a, h
             sub b
-            cpi 11
+            cpi 12
             cmc
             rnc
 keep_car:
@@ -1141,11 +1220,11 @@ slide_clear:
             jc erase_player
             lhld next_traffic
             lda player_column
-            sui 4
+            sui 5
             mov b, a
             mov a, h
             sub b
-            cpi 11
+            cpi 12
             jnc slide
             call vertical_intersection
             jc erase_player
@@ -1326,7 +1405,7 @@ load_profile:
             mov a, m
             sta bend
             lxi d, traffic_y
-            .loop 7
+            .loop 8
                 inx h
                 mov a, m
                 stax d

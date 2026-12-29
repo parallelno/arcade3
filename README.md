@@ -38,10 +38,13 @@ Releasing steering straightens the car without recentering it.
 Reversing resets the turn animation. The route opens from three lanes to
 four on the highway, merges through three to two in town, then widens
 again. Each change starts at the horizon and works toward the player,
-moving the curbs as well as the lane dividers. At a given depth the town
-road is 80% and the highway 120% of the three-lane width, rounded to pixels.
+moving only the outside edge. The two through lanes keep their width and
+center divider. The third lane opens on the right, the fourth on the
+left, and narrowing reverses that order.
 Two staggered traffic slots cycle through a coupe, box truck, sedan and
-motorcycle. Each vehicle approaches in four sizes and follows its lane.
+motorcycle. Each vehicle approaches in four sizes and follows a through
+lane. Its center is within one pixel of the lane center at the tire
+contact row, including on hills and through lane changes.
 The road shows 42..64 rows below a 256 x 36 skyline. This experiment has
 no collisions, dashboard, sound or backbuffer.
 Boot the floppy, not the ROM: it loads executable code onto two RAM disks.
@@ -73,16 +76,18 @@ Each bank uses a 256-byte bias table and inline row dispatch to select
 the transition from the previous and current center/paint keys.
 
 The profile includes both traffic sprites, sizes and vertical positions.
-`HILL8.BIN` packs both horizontal positions into one lookup per camera
-offset and half-step. `HILL9.BIN` holds the compiled traffic sprites,
-including partially visible poses. These map at `$8000` and `$E000`
-on page 0 of disk two. `DRIVERS.BIN` maps at `$8000` on page 1 of the
+`HILL8.BIN` packs two four-bit displacements into one lookup per camera
+offset and half-step. Positions use two-pixel units. Compiled traffic
+sprites, including crest-clipped poses, have shifts of 0, 2, 4 and 6
+pixels. The coupe uses `HILL9.BIN`; the truck, sedan and motorcycle
+share the tails of `HILL1.BIN`, `HILL6.BIN` and `HILL7.BIN` respectively.
+`DRIVERS.BIN` maps at `$8000` on page 1 of the
 second RAM disk for the overlay pass. `SHIFT2.BIN`, `SHIFT4.BIN` and
 `SHIFT6.BIN` hold pre-shifted player poses at `$E000` on pages 1..3 of
 that disk. During turns clear of traffic, one opaque pass replaces
 both footprints, clearing one extra row if the scroll changes.
 While the beam is scanning, the CPU prepares the next steering, hill and
-traffic state. PIT 2 schedules the vehicles after the first 24 or 32 depths,
+traffic state. PIT 2 schedules the vehicles after 24, 32, 40 or 48 depths,
 below the lowest car row (under 56 units of 128 ticks). When the scroll
 register needs no change, cars can instead be drawn ahead of the beam
 before the first road bank. The cars go into
@@ -112,20 +117,21 @@ changes of curvature to smooth lateral motion at mid-distance.
 `HILL0.BIN` through `HILL7.BIN` contain sparse refresh lists in
 the `$8000` and `$E000` windows of disk one. Each list maps over
 the opposite plane, leaving its destination directly writable.
-The twelve `HILL` resources total 69,312 bytes across the existing two disks.
+The twelve `HILL` resources total 78,998 bytes across the existing two disks.
 
 At maximum speed, alternating steering every 200 refreshes for 1,200
-refreshes, v6emul measured **1,200 renders / 71,884,808 CPU cycles = 50.08 fps**
+refreshes, v6emul measured **1,200 renders / 71,884,804 CPU cycles = 50.08 fps**
 at 3 MHz, including active steering. `road-profile` checks the completion
 counter and compares consecutive screen images at each refresh. No refresh
 lacked a completion (previously 193); neither run had identical consecutive
 scanouts. A completion is not a buffer swap: the old renderer could draw
 parts of a new image before finishing it.
 
-Random PC sampling (600..1,400 cycles apart) estimated 26.6% waiting for
+Random PC sampling (600..1,400 cycles apart) estimated 25.4% waiting for
 raster alignment and 0.2% idle. This is not guaranteed per-frame capacity.
-The longest sampled road pass took 30.9 ms and the largest gap between
-completions was 32.3 ms. `road-test` saves `build\traffic.png`, `build\hills.png`,
+The longest sampled road pass took 28.6 ms and the largest gap between
+completions was 32.4 ms. `road-test` saves `build\junctions.png`,
+`build\traffic.png`, `build\hills.png`,
 `build\offroad.png` and `build\turns.png` and checks road and overlay pixels,
 live car scanout and both RAM disks. It then runs a separate instrumented
 build under `build\audit` to compare road stores with actual changed bytes.

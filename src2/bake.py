@@ -21,20 +21,29 @@ def lanes(t, y):
     return (4, 3, 2, 3)[((t - 16 - y // 4) % 128) // 32]
 
 
+def lane_width(z):
+    return round((12 + 2*z) * 0.6)
+
+
 def road_rows(count):
+    # Two through lanes straddle the projection center. The third lane
+    # opens on the right and the fourth on the left, without moving them.
+    first = -2 if count == 4 else -1
     for z in range(64):
-        half = round((12 + z * 2) * (count + 2) / 5)
+        pitch = lane_width(z)
         edge = 1 + z // 5
         width = 1 + z // 11
         for marked in (False, True):
             for shift in range(0, 8, 2):
                 mid = 256 + shift
                 row = Image.new("L", (512, 1))
-                row.paste(4 if marked else 12, (mid-half-edge, 0, mid+half+edge, 1))
-                row.paste(8, (mid-half, 0, mid+half, 1))
+                left = mid + first * pitch
+                right = left + count * pitch
+                row.paste(4 if marked else 12, (left-edge, 0, right+edge, 1))
+                row.paste(8, (left, 0, right, 1))
                 if marked:
                     for i in range(1, count):
-                        x = mid + round((2*i-count) * half / count) - width // 2
+                        x = left + i*pitch - width // 2
                         row.paste(12, (x, 0, x+width, 1))
                 yield row
 
@@ -240,17 +249,25 @@ def vehicles():
                for size in ((8, 6), (16, 10), (24, 16), (32, 22))]
 
 
-def car_code(shift=0, traffic_only=False):
-    # Byte-aligned traffic is drawn first. Masked player pixels go on top.
+# Traffic directories share the space after the road refresh lists.
+FLEET = ((9, 0xe000), (1, 0xee00), (6, 0x8f00), (7, 0xf200))
+
+
+def car_code(shift=0, vehicle=None, visible=None):
     sprites = list(cars())
     frames = sprites[:3] + [None]*4 + sprites[3:7] + [None]*14 + sprites[7:]*2 + sprites[1:3]
-    if traffic_only:
-        frames = []
-        for fleet in vehicles():
-            frames.extend([None]*3 + fleet + [None]*4 +
-                          [car.crop((0, 0, car.width, h)) for car in fleet[:2]
-                           for h in range(1, car.height)] + [None]*7)
-    code = [".org 0xe000" if shift or traffic_only else ".org 0x8000",
+    origin = 0xe000 if shift else 0x8000
+    if vehicle is not None:
+        origin = FLEET[vehicle][1]
+        frames = [None]*128
+        fleet = list(vehicles())[vehicle]
+        for pose, height, alignment in visible:
+            image = fleet[pose-3]
+            index = pose if height == image.height else height + (10 if pose == 3 else 15)
+            padded = Image.new("L", (image.width+8, height))
+            padded.paste(image, (alignment, 0))
+            frames[index + 16*alignment] = padded
+    code = [f".org {origin}",
             "    .word " + ", ".join(f"car_{i}" if frames[i] and (not shift or i < 3 or i >= 25) else "0"
                                      for i in range(len(frames)))]
     for number, sprite in enumerate(frames):
@@ -258,7 +275,9 @@ def car_code(shift=0, traffic_only=False):
         if sprite is None or shift and 3 <= index < 25:
             continue
         code.append(f"car_{number}:")
-        if index >= 27:
+        if 7 <= index < 11:
+            sprite = Image.new("L", (sprite.width+8, sprite.height))
+        elif index >= 27:
             # Steady steering moves 2 or 4 pixels. Overwrite the union of
             # both footprints in one pass when no traffic is underneath.
             start = shift
@@ -279,8 +298,20 @@ def car_code(shift=0, traffic_only=False):
             for x in range(0, sprite.width, 8):
                 if x:
                     code.append("    inr h")
-                code.append("    mov l, d")
-                for y in reversed(range(sprite.height)):
+                top, bottom = 0, sprite.height
+                if vehicle is not None:
+                    column = sprite.crop((x, 0, x+8, sprite.height))
+                    bounds = column.point(lambda v: v & bit).getbbox()
+                    if not bounds:
+                        continue
+                    top, bottom = bounds[1], bounds[3]
+                skip = sprite.height - bottom
+                if skip > 3:
+                    code.extend(["    mov a, d", f"    adi {skip}", "    mov l, a"])
+                else:
+                    code.append("    mov l, d")
+                    code.extend(["    inr l"] * skip)
+                for y in reversed(range(top, bottom)):
                     # Clip the old footprint to the previously visible road.
                     if index in (7, 8):
                         code.extend(["    mov a, l", "    cmp e", f"    jnc clipped_{index}_{plane}_{x}"])
@@ -289,6 +320,9 @@ def car_code(shift=0, traffic_only=False):
                     value = sum(128 >> j for j, p in enumerate(pixels) if p & bit)
                     if 7 <= index < 11:
                         code.append("    mov m, b")
+                    elif vehicle is not None and not value:
+                        # Old traffic is erased before either vehicle is drawn.
+                        pass
                     elif (index < 3 or index in (25, 26)) and mask:
                         if mask != 255:
                             code.extend(["    mov a, m", f"    ani {mask}"])
@@ -299,7 +333,7 @@ def car_code(shift=0, traffic_only=False):
                         code.append("    mov m, c")
                     else:
                         code.append(f"    mvi m, {value}" if value else "    mov m, b")
-                    if y:
+                    if y > top:
                         code.append("    inr l")
                 if index in (7, 8):
                     code.append(f"clipped_{index}_{plane}_{x}:")
@@ -334,7 +368,7 @@ def profile(t):
     return depths
 
 
-def profiles(early, positions=None):
+def profiles(early, positions=None, visible=None):
     data = bytearray()
     for t in range(128):
         # Bend changes happen on whole steps. Offset the more expensive
@@ -372,20 +406,31 @@ def profiles(early, positions=None):
             if z < depths[0]:
                 y = 2 * (z - depths[0])
             assert y + 6 <= 64 - drop
-            n = lanes(step, max(0, y))
-            half = round((12 + 2*z) * (n+2) / 5)
-            lane = min(84, round(half*(n-1)/n)) * (1 if vehicle & 1 else -1)
+            # The tire contact is five rows below the depth anchor. Use
+            # that row's actual projected width and bend, even on hills.
+            contact = max(0, y+5)
+            ground = depths[contact] if contact < 40 else contact
+            side = 1 if vehicle & 1 else -1
             pose = 3 + sum(z >= limit for limit in (10, 24, 40))
-            curve = (128 + heading + lane + 4 - 4*(pose-2)) * 256 + bend * z * (65 - z) // 2
-            xs = [(curve + (pan-heading)*4*z)//2048 for pan in range(-10, 11)]
-            assert 0 <= min(xs) <= max(xs) <= 32-(pose-2)
+            width = (pose-2)*8
+            curve = (128+heading)*256 + bend*ground*(65-ground)//2
+            # Anchor to the rendered center, then round the lane offset
+            # symmetrically so both tire tracks stay within one pixel.
+            lane = side * round(lane_width(ground)/4)
+            xs = [(curve + (pan-heading)*4*ground)//512 + lane - width//4
+                  for pan in range(-10, 11)]
+            assert 0 <= min(xs) <= max(xs) and max(xs)//4 + pose-1 <= 32
             columns.append(xs)
-            struct.pack_into("<BBB", record, 44+slot*3, 124-y, pose, vehicle*32)
-        # A single lookup tracks both cars across all 21 camera positions.
-        record[50] = 160 + min(columns[1])
+            height = min((6, 10, 16, 22)[pose-3], 6+y)
+            if visible is not None and height > 0:
+                visible[vehicle].update((pose, height, 2*(x%4)) for x in xs)
+            struct.pack_into("<BBB", record, 44+slot*3, 124-y, pose, FLEET[vehicle][1] >> 8)
+            record[50+slot] = min(xs)
+        # Two four-bit offsets in units of two pixels.
         if positions is not None:
             for i, (near, far) in enumerate(zip(*columns)):
-                positions[i*256+phase] = near + 32*(far-min(columns[1]))
+                assert near-record[50] < 16 and far-record[51] < 16
+                positions[i*256+phase] = near-record[50] + 16*(far-record[51])
         data.extend(record)
     return data
 
@@ -467,11 +512,11 @@ def bake():
                     seq = transition(road[n,z], pose, index//2 - 1, index&1)
                     banks[z//8].append(seq)
     counts = Counter(p for bank in banks for seq in bank for p in seq)
-    for number, bank in enumerate(banks):
+    for bank in banks:
         for i, seq in enumerate(bank):
             expanded = []
             for piece in seq:
-                if len(piece) == 3 and counts[piece] < (9 if number >= 6 else 15):
+                if len(piece) == 3 and counts[piece] < 9:
                     x, a, b = piece
                     expanded.extend([(x, a), (x+1, b)])
                 else:
@@ -516,10 +561,16 @@ def bake():
     table.extend([".align 4096", f'stores: .incbin "{OUT.as_posix()}/STORES.BIN"',
                   ".if stores != 0x2000", '    .error "transition target base moved"', ".endif"])
     extras = list(refresh_tables(road))
-    fleet = assemble("HILL9", car_code(traffic_only=True))
     positions = bytearray(21*256)
-    extras.extend([(4, -1, positions), (4, 1, fleet + bytes(len(fleet)%2))])
-    extras.extend([(6, -1, profiles(True, positions)), (7, -1, profiles(False, positions))])
+    visible = [set() for _ in FLEET]
+    extras.extend([(4, -1, positions), (4, 1, b"")])
+    extras.extend([(6, -1, profiles(True, positions, visible)), (7, -1, profiles(False, positions, visible))])
+    for vehicle, (index, origin) in enumerate(FLEET):
+        bank, window, data = extras[index]
+        offset = origin % 8192
+        assert len(data) <= offset
+        program = assemble(f"HILL{index}", car_code(vehicle=vehicle, visible=visible[vehicle]))
+        extras[index] = bank, window, data.ljust(offset, b"\0") + program + bytes(len(program)%2)
     for shift in (2, 4, 6):
         data = assemble(f"SHIFT{shift}", car_code(shift))
         extras.append((4 + shift // 2, 1, data + bytes(len(data) % 2)))
