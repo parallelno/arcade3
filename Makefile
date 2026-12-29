@@ -50,3 +50,23 @@ test: all $(RAW)
 
 profile: all
 	"$(PYTHON)" src\test.py --profile
+
+.PHONY: road road-test road-run
+road: build/road.fdd
+
+build/scanlines.asm: src2/bake.py src/race.py | build
+	"$(PYTHON)" src2\bake.py
+
+build/road.rom: src2/main.asm build/scanlines.asm $(ASM)
+	"$(ASM)" src2\main.asm -l -o build\road.rom
+	"$(PYTHON)" -c "from pathlib import Path; assert Path('build/road.rom').stat().st_size <= 0x7d00, 'Road code overlaps stack'"
+
+build/road.fdd: build/road.rom $(FDD)
+	"$(FDD)" --boot build\road.rom -o build\road.fdd
+
+road-test: road
+	"$(PYTHON)" src2\test.py
+
+road-run: road
+	"$(PYTHON)" -c "import json,pathlib; pathlib.Path('build/road-settings.json').write_text(json.dumps(dict(bootPath='boot/boots.bin')))"
+	cd /d "$(subst /,\,$(DEV))" && devector.exe -settingsPath "$(subst /,\,$(CURDIR))\build\road-settings.json" -path "$(subst /,\,$(CURDIR))\build\road.fdd"

@@ -21,6 +21,41 @@ machine. It installs the pinned Arcade1/Arcade2 toolchain under `tools\local`
 and `.venv`: GNU Make, v6clang, v6asm/v6fdd, v6gel, Salvador, the emulators
 and managed Python. No sibling checkout or video is needed to build.
 
+## Road-only experiment (`src2`)
+
+```powershell
+.\make.cmd road       # build\road.fdd, road.rom and road.lst
+.\make.cmd road-run   # launch the separate floppy in Devector
+.\make.cmd road-test  # verify VRAM writes and benchmark in v6emul
+```
+
+Hold **Up** to accelerate, release to coast, **Down** to brake, and
+**Left / Right** to steer while moving. The only display is the 256 x 64
+road strip. There are no cars, skyline, dashboard, sound, RAM disks or
+backbuffer. The boot floppy contains only the program.
+
+`src2\bake.py` uses the main game's geometry at build time. It emits
+`build\scanlines.asm` with 64 depths, two paint states and four two-pixel
+alignments. Each directory entry selects executable code, not a bitmap.
+After seeding the solid asphalt once, the renderer caches only the projected
+center and paint bit per row. Unchanged rows are skipped. For changed rows
+the generator limits the code to bytes that could differ given the maximum
+steering and bend step. These include the old and new edges and lane dashes.
+Each baked `MVI A,nn` is compared directly with VRAM using `CMP M` before
+storing, so unchanged bytes are not rewritten. At rest the renderer idles.
+The first IRQ starts PIT 2. Before each changed row the renderer checks
+the beam in 128-tick units
+and waits if the beam is too close. This protects individual scanlines,
+not an atomic swap of the entire road.
+
+At maximum speed, alternating steering every 200 refreshes for 1,200
+refreshes, v6emul measured **735 renders / 71,884,796 CPU cycles = 30.67 fps**
+at 3 MHz, up from 20.87 fps with full spans. This includes IRQs, beam waits
+and store counting. Across 64 sampled frames, actual stores exactly matched
+the number of changed VRAM bytes (281.6 per frame on average). The test also
+compares live scanlines against adjacent projections. This is not a
+like-for-like benchmark of the full game below.
+
 ## Drive
 
 - The starter waves a checkered flag on the road under **READY**. **Up** immediately
