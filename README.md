@@ -21,7 +21,7 @@ machine. It installs the pinned Arcade1/Arcade2 toolchain under `tools\local`
 and `.venv`: GNU Make, v6clang, v6asm/v6fdd, v6gel, Salvador, the emulators
 and managed Python. No sibling checkout or video is needed to build.
 
-## Road and two-plane car experiment (`src2`)
+## Fixed-dashboard and software-hill experiment (`src2`)
 
 ```powershell
 .\make.cmd road       # build\road.fdd, road.rom and road.lst
@@ -53,22 +53,28 @@ The effect is visual only: it does not deduct speed or damage points.
 The checkered START gantry, starter and lights mark the beginning of
 each lap. Pass the FINISH gantry to loop straight into the next lap.
 Direction signs, billboards, cones, tires, flags, fences and barriers
-approach in three sizes. The road shows 42..64 rows below a 256 x 36
-skyline. This experiment has no dashboard, sound or backbuffer.
+approach in three sizes. The road shows 42..64 rows below the town.
+There is no sound or backbuffer in this experiment.
 Boot the floppy, not the ROM: it loads executable code onto two RAM disks.
+
+The fixed 256 x 64 dashboard starts at y=192. `PANEL.BIN` supplies the
+two static overlay planes at boot. The instruments update at most once
+every four refreshes (~12.5 Hz): speed (0..224 km/h), automatic gear,
+a simulated RPM bar, lap number, moving time in seconds (capped at 255)
+and a schematic circuit. Red is the player's distance along the route;
+the two white dots are independent constant-speed pacers, not the nearby
+passing traffic. The pacers stop at the finish. Crossing the line resets
+them and the timer for the next lap. Stopping pauses the race clock.
 
 The build converts `src\skyline.png` into a 1,152-byte, one-bit skyline
 with solid blue sky, white clouds and a dithered town. At boot, the CPU
 copies it from `$D800` in `PATCH1.BIN` to `$8000`. A constant `$E000`
-background selects blue and white, shared with the curbs. The skyline
-scrolls vertically with the hills without per-frame copies. The town
-also pans up to 24 pixels either way with the bends. The clouds stay
-fixed horizontally. Two 512-byte town strips in `PATCH2.BIN` provide
-four-pixel steps by wrapping columns at the screen edge. The PIT lets
-the renderer defer a small shift rather than copy during town scanout.
-The renderer
-exposes wrapped sky rows during blanking and restores the black lower edge
-after the scroll latch. The town meets the road directly at every offset.
+background selects blue and white, shared with the curbs. Clouds stay
+fixed. Two 512-byte town strips in `PATCH2.BIN` provide four-pixel steps
+up to 24 pixels either way by wrapping columns at the screen edge.
+The town moves vertically with the horizon. Both axes share a single
+copy, using stack reads when the PIT shows enough time before the IRQ.
+Horizontal-only updates can wait for a less busy frame.
 
 `src2\bake.py` compares the old and new road shapes **at build time**.
 For each of 64 depths it handles four two-pixel alignments, both paint
@@ -98,11 +104,10 @@ share the tails of `HILL1.BIN`, `HILL6.BIN` and `HILL7.BIN` respectively.
 second RAM disk for the overlay pass. `SHIFT2.BIN`, `SHIFT4.BIN` and
 `SHIFT6.BIN` hold pre-shifted player poses at `$E000` on pages 1..3 of
 that disk. During turns clear of traffic, one opaque pass replaces
-both footprints, clearing one extra row if the scroll changes.
+both footprints.
 While the beam is scanning, the CPU prepares the next steering, hill and
-traffic state. PIT 2 schedules the vehicles after 24, 32, 40 or 48 depths,
-below the lowest car row (under 56 units of 128 ticks). When the scroll
-register needs no change, cars can instead be drawn ahead of the beam
+traffic state. PIT 2 schedules vehicles after 24, 32, 40, 48 or 56 depths,
+below the lowest car row (under 56 units of 128 ticks). Cars can also be drawn ahead of the beam
 before the first road bank. The cars go into
 `$A000` and `$C000`. The two overlay bits select transparent, white, red or
 black independently of the underlying road. The player is masked over
@@ -118,14 +123,16 @@ checking the PIT before disabling interrupts for each burst. Partly
 hidden traffic still uses a clipped erase at the crest.
 
 The route repeats every 128 steps (256 distance units). Paint still
-advances at the original speed. Port 3 moves the horizon
-between screen rows 126 and 148. The player stays at rows 162..183.
-The overlay clips the road at row 189 by changing only newly covered or
-uncovered rows. Screen rows 190..255 stay black for a future dashboard;
-the hardware still scrolls all four planes. The distant 40 rows skip or repeat projected
-depths, changing width, curvature and paint spacing together. At the summit
-the first visible depth advances from 0 to 12, tripling the road width at
-the horizon. The valley shifts depths back by up to seven samples.
+advances at the original speed. Hardware scrolling is disabled: port 3
+returns to 255 after each keyboard read. The horizon moves between
+rows 126 and 148, the player stays at 162..183, and the road always ends
+at 189. The renderer changes one crossing row between sky and grass
+and caches the previous road keys by physical screen row. The audit
+counts road stores relative to this grass baseline, excluding sky copies.
+The distant 40 rows skip or repeat projected depths. At the summit the
+first visible depth advances from 0 to 15. The crest shape holds steady
+on steps when the town moves vertically. The valley shifts depths back
+by up to seven samples.
 Traffic uses the inverse mapping and emerges roof first at the
 crest. The nearest 24 rows retain their original depth indices.
 
@@ -137,23 +144,24 @@ changes of curvature to smooth lateral motion at mid-distance.
 `HILL0.BIN` through `HILL7.BIN` contain sparse refresh lists in
 the `$8000` and `$E000` windows of disk one. Each list maps over
 the opposite plane, leaving its destination directly writable.
-The twelve `HILL` resources total 87,430 bytes across the existing two disks.
+The twelve `HILL` resources total 88,986 bytes across the existing two disks.
 
 At maximum speed, alternating steering every 200 refreshes for 1,200
-refreshes, v6emul measured **1,200 renders / 71,884,804 CPU cycles = 50.08 fps**
+refreshes, v6emul measured **1,200 renders / 71,884,796 CPU cycles = 50.08 fps**
 at 3 MHz, including active steering. `road-profile` checks the completion
 counter and compares consecutive screen images at each refresh. All 1,200
 refreshes had a completion and no consecutive scanouts were identical.
 This measures one drive, not a guarantee for every input sequence.
 
-Random PC sampling (600..1,400 cycles apart) estimated 25.2% waiting for
-raster alignment and 0.2% idle. Gates and props took about 1.0% and
-town movement 1.3%, with shared erases counted separately. The longest
-sampled road pass took 29.5 ms and the largest gap between completions
-was 32.1 ms. `road-test` saves `build\race.png`, `build\crash.png`, `build\junctions.png`,
+Random PC sampling (600..1,400 cycles apart) estimated 30.0% waiting for
+vehicle/foreground alignment and 0.2% idle. The instruments took 1.0%
+and town/horizon work (including its raster wait) 2.8%. The 92 height
+changes had an average completion gap of 24.0 ms and a worst gap of
+33.1 ms, versus a 32.1 ms worst gap in the hardware-scroll build without
+a dashboard. `road-test` saves `build\race.png`, `build\crash.png`, `build\junctions.png`,
 `build\traffic.png`, `build\hills.png`,
 `build\offroad.png` and `build\turns.png` and checks road and overlay pixels,
-live car scanout and both RAM disks. It then runs a separate instrumented
+live car scanout, dashboard pixels, lap resets and both RAM disks. It then runs a separate instrumented
 build under `build\audit` to compare road stores with actual changed bytes.
 The release build omits store counting.
 

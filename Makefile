@@ -58,7 +58,7 @@ ROAD_DIR := $(if $(filter 1,$(AUDIT)),build/audit,build)
 ROAD_PATH := $(subst /,\,$(ROAD_DIR))
 road: $(ROAD_DIR)/road.fdd
 
-PATCHES := $(foreach n,0 1 2 3 4 5 6 7,$(ROAD_DIR)/PATCH$(n).BIN) $(ROAD_DIR)/DRIVERS.BIN \
+PATCHES := $(foreach n,0 1 2 3 4 5 6 7,$(ROAD_DIR)/PATCH$(n).BIN) $(ROAD_DIR)/DRIVERS.BIN $(ROAD_DIR)/PANEL.BIN \
            $(foreach n,0 1 2 3 4 5 6 7 8 9 10 11,$(ROAD_DIR)/HILL$(n).BIN) \
            $(foreach n,2 4 6,$(ROAD_DIR)/SHIFT$(n).BIN)
 $(ROAD_DIR)/scanlines.asm $(ROAD_DIR)/STORES.BIN $(PATCHES) &: src2/bake.py src/race.py src/skyline.png $(SHEETS) ref/Retro\ Vehicle\ Sprite\ Sheet.png $(ASM) | build

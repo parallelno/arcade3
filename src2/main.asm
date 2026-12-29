@@ -33,14 +33,14 @@ traffic:    .word 0
 traffic_pose: .byte 0
 direction:  .byte 0
 shown_hill: .byte 0
-scroll:     .byte 0
+height_offset: .byte 0
 ceiling:    .byte 130
 hill_step:  .byte 0
-next_scroll: .byte 0
+next_height: .byte 0
 next_ceiling: .byte 130
 shown_player: .byte 255
-seam_scroll: .byte 22
-close_seam: .byte 0
+town_bottom: .byte 130
+hill_frames: .byte 0
 map_one:    .byte 0
 map_two:    .byte 0
 paint_phase: .byte 0
@@ -79,6 +79,19 @@ left_pos:   .word 0
 right_art:  .word 0
 right_pos:  .word 0
 last_profile: .word 255
+            .byte 0  ; Keep the panel state at $01D6 for the emulator.
+lap_no:     .byte 1
+seconds:    .word 0
+subsecond:  .byte 0
+pace_one:   .word 0
+pace_two:   .word 0
+hud_tick:   .byte 252
+hud_speed:  .byte 255
+hud_lap:    .byte 0
+hud_time:   .word 65535
+hud_player: .byte 0
+hud_first:  .byte 0
+hud_second: .byte 0
             .align 256
             .loop 21
                 .byte 0
@@ -109,18 +122,7 @@ clear:
             inx h
             cmp h
             jnz clear
-            ; The lower band ends exactly at the hardware scroll seam.
-            lxi h, 0xa000
-blank:
-            mov a, l
-            cpi 66
-            jnc visible
-            mvi m, 255
-visible:
-            inx h
-            mov a, h
-            cpi 0xe0
-            jnz blank
+            call load_panel
             ; One sky bitmap in $8000. Constant $E000 selects blue/white.
             mvi a, 33
             out 0x10
@@ -152,7 +154,7 @@ blue_pixel:
             mvi m, 255
             inr l
             mov a, l
-            cpi 22
+            ora a
             jnz blue_pixel
             inr h
             jnz blue_column
@@ -166,9 +168,13 @@ sync:
             lxi b, 0
             jmp project
 road_idle:
-            lda close_seam
+            lda speed
             ora a
-            cnz seal_bottom
+            jnz check_motion
+            lda hud_speed
+            ora a
+            cnz instruments
+check_motion:
             ; Do not count a polling pass as a frame when motion has stopped.
             lhld travel
             dad h
@@ -187,6 +193,8 @@ road_idle:
             cmp b
             jz road_idle
 frame:
+            lda ticks
+            sta pass_tick
             ; Bound cross-depth transitions to two alignment steps.
             lda steer
             mov b, a
@@ -238,6 +246,7 @@ step_ready:
             .endloop
             sta paint_phase
             call load_profile
+            call move_horizon
             call update_lanes
             lda heading
             mov c, a
@@ -271,8 +280,6 @@ step_ready:
             dad h
             dad d
 project:
-            lda ticks
-            sta pass_tick
 .if AUDIT
             xra a
             sta writes
@@ -314,11 +321,6 @@ project:
             lda cars_pending
             ora a
             cnz check_slot
-            ; Long passes can span an IRQ. Service the bottom edge while
-            ; both road banks are unmapped, before the last row scans.
-            lda close_seam
-            ora a
-            cnz seal_midpass
             mvi a, 32
             sta map_two
             out 0x11
@@ -332,7 +334,7 @@ project:
             call 0xa900
             lda cars_pending
             ora a
-            cnz paint_cars
+            cnz check_slot
             lda sky_dirty
             ora a
             jz town_done
@@ -351,6 +353,19 @@ town_done:
             sta map_two
             out 0x11
             call 0xa900
+            lda cars_pending
+            ora a
+            cnz paint_cars
+            push b
+            push d
+            push h
+            xra a
+            sta map_two
+            out 0x11
+            call instruments
+            pop h
+            pop d
+            pop b
             ; Leave the last foreground bank for the next upper border.
             ; Even a very light pass then samples fresh steering next time.
             push h
@@ -458,25 +473,8 @@ draw_cars:
             mov l, a
             shld next_far
             call collision
-            lda next_scroll
-            mov b, a
-            mvi a, 95
-            sub b
-            sta player_top
-            lda next_scroll
-            mov b, a
-            lda scroll
-            cmp b
-            jz early_cars
+            jmp early_cars
 await_horizon:
-            mvi a, 0x80
-            out 8
-            in 9
-            ral
-            in 9
-            ral
-            cpi 220
-            jnc await_horizon
             ret
 await_band:
             ; Projection is ready. Start VRAM writes behind the lowest
@@ -487,24 +485,14 @@ await_band:
             ral
             in 9
             ral
-            ; Reserve time for port 3 to be committed before the IRQ.
-            cpi 4
-            jc check_scroll
             cpi 56
             jc commit_cars
             ; A long preceding pass can put us in the next upper border.
-            ; Use that window only if we need no new port-3 latch.
             cpi 180
             jc band_busy
             cpi 201
-            jnc check_scroll
+            jnc commit_cars
             call scene_pending
-            jnz band_busy
-check_scroll:
-            lda next_scroll
-            mov c, a
-            lda scroll
-            cmp c
             jz commit_cars
 band_busy:
             lhld waits
@@ -525,9 +513,9 @@ commit_cars:
             lda offset
             cmp c
             jnz repaint
-            lda next_scroll
+            lda next_height
             mov c, a
-            lda scroll
+            lda height_offset
             cmp c
             jnz repaint
             lda next_player
@@ -581,15 +569,8 @@ repaint:
 protected:
             xra a
             sta keep_traffic
-            lda scroll
-            mov b, a
-            mvi a, 72
-            sub b
-            sta old_bottom
-            lda next_scroll
-            sta scroll
-            cma
-            out 3
+            lda next_height
+            sta height_offset
             lda redraw_far
             ora a
             cnz erase_far
@@ -604,7 +585,6 @@ protected:
             adi 4
             call sprite
 new_car:
-            call dashboard_edge
             lda next_ceiling
             sta ceiling
             lda next_player
@@ -620,8 +600,7 @@ erase_player:
             dcr a
 clear_start:
             mov h, a
-            lda old_bottom
-            mov l, a
+            mvi l, 72
             mvi b, 6
             mvi a, 22
             call clear_rect
@@ -702,82 +681,6 @@ sprite_table:
             mvi c, 255
             ret
 
-; The first eight pixels still use the previous scroll at the latch.
-; Expose new sky during blanking, but restore black only after line zero.
-seal_midpass:
-            push h
-            push d
-            push b
-            call seal_bottom
-            pop b
-            pop d
-            pop h
-            ret
-seal_bottom:
-            mvi a, 0x80
-            out 8
-            in 9
-            ral
-            in 9
-            ral
-            cpi 190
-            jnc seal_bottom
-            xra a
-            sta close_seam
-            lda scroll
-            adi 22
-            mov c, a
-            lda seam_scroll
-            cmp c
-            rnc
-            mov d, a
-            mvi b, 255
-            mov a, c
-            jmp seam_start
-scroll_seam:
-            lda scroll
-            adi 22
-            mov c, a
-            lda seam_scroll
-            cmp c
-            rz
-            jnc expose_sky
-            mvi a, 1
-            sta close_seam
-            ret
-expose_sky:
-            mov d, c
-            mov c, a
-            ; IRQ can interrupt executable road banks over both overlay planes.
-            xra a
-            out 0x10
-            out 0x11
-            mvi b, 0
-            mov a, d
-            call seam_start
-            lda map_one
-            out 0x10
-            lda map_two
-            out 0x11
-            ret
-seam_start:
-            sta seam_scroll
-            mvi a, 22
-            sub d
-            mov l, a
-seam_row:
-            dcr l
-            mvi h, 0xa0
-            .loop 64
-                mov m, b
-                inr h
-            .endloop
-            inr d
-            mov a, d
-            cmp c
-            jnz seam_row
-            ret
-
 irq:
             push psw
             push b
@@ -791,14 +694,9 @@ init:
             in 2
             cma
             mov b, a
-            lda scroll
-            cma
+            mvi a, 255
             out 3
-            push b
-            push d
-            call scroll_seam
-            pop d
-            pop b
+            call race_clock
             lda ticks
             inr a
             sta ticks
@@ -838,6 +736,7 @@ advance:
             mov l, a
             jnc moved
             inr h
+            cz new_lap
 moved:
             shld travel
             mov a, b
@@ -923,6 +822,101 @@ far_base:   .byte 0
 next_player: .byte 0
 redraw_player: .byte 0
 writes:     .word 0
+
+panel_name: .text "PANEL   BIN"
+panel_file: .word panel_name, 0x8000, 4096
+            .byte 0
+load_panel:
+            lxi h, panel_file
+            call fdd_load
+            jc disk_error
+            lxi h, 0x8000
+            mvi d, 160
+panel_column:
+            mvi e, 0
+panel_copy:
+            mov a, m
+            stax d
+            mvi m, 0
+            inx h
+            inr e
+            mov a, e
+            cpi 64
+            jnz panel_copy
+            mvi a, 255
+            stax d
+            inr e
+            stax d
+            inr d
+            mov a, d
+            cpi 224
+            jnz panel_column
+            mvi h, 224
+panel_blue:
+            mvi l, 0
+panel_base:
+            mvi m, 255
+            inr l
+            mov a, l
+            cpi 64
+            jnz panel_base
+            inr h
+            jnz panel_blue
+            ret
+
+new_lap:
+            push h
+            lxi h, 0
+            shld pace_one
+            shld pace_two
+            shld seconds
+            pop h
+            xra a
+            sta subsecond
+            lda lap_no
+            inr a
+            cpi 100
+            jc lap_ready
+            mvi a, 1
+lap_ready:
+            sta lap_no
+            ret
+
+; Pacers run independently of the local passing-traffic animation.
+race_clock:
+            lda speed
+            ora a
+            rz
+            lhld pace_one
+            mvi a, 90
+            call advance_pace
+            shld pace_one
+            lhld pace_two
+            mvi a, 104
+            call advance_pace
+            shld pace_two
+            lda subsecond
+            inr a
+            cpi 50
+            jc clock_tick
+            lhld seconds
+            inr l
+            jnz clock_ready
+            dcr l
+clock_ready:
+            shld seconds
+            xra a
+clock_tick:
+            sta subsecond
+            ret
+advance_pace:
+            add l
+            mov l, a
+            rnc
+            inr h
+            rnz
+            lxi h, 65535
+            ret
 
 load_banks:
             lxi h, load_0
@@ -1038,7 +1032,7 @@ hill_read:
 
 draw_pose:  .byte 0
 keep_traffic: .byte 0
-player_top: .byte 94
+player_top: .byte 95
 ; Each table nibble is a displacement in two-pixel units. The low
 ; two position bits select a shifted pose in the vehicle directory.
 traffic_positions:
@@ -1222,7 +1216,7 @@ same_pose:
             mov b, a
             lda offset
             sub b
-            jz check_vertical
+            jz draw_traffic
             cpi 1
             jz slide_left
             mov a, c
@@ -1268,45 +1262,9 @@ slide:
 sharp_slide:
             adi 2
             sta draw_pose
-            call vertical_delta
-            jz draw_traffic
-            ; A scroll step exposes just one row beyond the opaque pose.
-            mov a, l
-            jc clear_strip
-            adi 21
-clear_strip:
-            mov l, a
-            lda player_column
-            mov h, a
-            xra a
-            .loop 5
-                mov m, a
-                inr h
-            .endloop
-            mov m, a
-            mov a, h
-            adi 27
-            mov h, a
-            xra a
-            .loop 5
-                mov m, a
-                inr h
-            .endloop
-            mov m, a
             jmp draw_traffic
-check_vertical:
-            call vertical_delta
-            jnz erase_player
-            jmp draw_traffic
-vertical_delta:
-            lda old_bottom
-            mov l, a
-            lda scroll
-            add l
-            cpi 72
-            ret
 
-; With no scroll change, the upper border is a second safe car slot.
+; The upper border is a second safe car slot.
 cars_pending: .byte 0
 check_slot:
             mvi a, 0x80
@@ -1406,11 +1364,7 @@ draw_player:
             ori 160
             sta player_column
             mov h, a
-            lda scroll
-            mov b, a
-            mvi a, 72
-            sub b
-            mov l, a
+            mvi l, 72
             ; Aligned poses live with traffic. The other three phases
             ; execute in the second disk's spare $E000 windows.
             mvi b, 128
@@ -1524,6 +1478,12 @@ exploding:
             mov a, l
             adi 16
             mov l, a
+            lda next_ceiling
+            sui 22
+            cmp l
+            jnc plume_visible
+            mov l, a
+plume_visible:
             lda hill_step
             ani 48
             cpi 16
@@ -1608,7 +1568,7 @@ finish_gate:
             mvi a, 66
             sta map_one
             out 0x10
-            call 0x9500
+            call 0x9800
 gate_done:
             xra a
             sta map_one
@@ -1652,7 +1612,6 @@ erase_full:
             ora a
             ret
 
-old_bottom: .byte 72
 ; HL points at the bottom row, A = even height, B = columns.
 clear_rect:
             mov d, h
@@ -1738,7 +1697,17 @@ sky_dirty:  .byte 0
 panorama:
             lda next_sky
             mov b, a
+            lda next_ceiling
+            mov c, a
+            lda town_bottom
+            cmp c
+            jnz sky_due
             ; After the skyline scans out, use the slack before the IRQ.
+            lda pass_tick
+            mov c, a
+            lda ticks
+            cmp c
+            rnz
             mvi a, 0x80
             out 8
             in 9
@@ -1746,14 +1715,9 @@ panorama:
             in 9
             ral
             cpi 90
-            jc sky_scanned
-            cpi 210
-            rc
-            jmp sky_late
-sky_scanned:
-            cpi 50
+            rnc
+            cpi 60
             jnc sky_due
-sky_late:
             lda gate
             ora a
             rnz
@@ -1767,6 +1731,9 @@ sky_late:
             cpi 6
             rc
 sky_due:
+            lda next_ceiling
+            sta town_bottom
+            mov c, a
             xra a
             sta sky_dirty
             mov a, b
@@ -1787,46 +1754,321 @@ sky_source:
             sta map_one
             out 0x10
             mvi b, 32
+            ; A full strip takes under 56 PIT units. Never borrow SP
+            ; across an IRQ, even if the preceding road pass ran late.
+            mvi a, 0x80
+            out 8
+            in 9
+            ral
+            in 9
+            ral
+            cpi 60
+            jc sky_copy
+            mov a, d
+            xchg
+            lxi h, 0
+            dad sp
+            shld sky_sp + 1
+            xchg
+            di
+            sphl
+            mov h, a
+sky_burst:
+            mov l, c
+            .loop 8
+                pop d
+                mov m, e
+                inr l
+                mov m, d
+                inr l
+            .endloop
+            mvi m, 0
+            inr h
+            mov a, h
+            ani 159
+            mov h, a
+            dcr b
+            jnz sky_burst
+sky_sp:
+            lxi sp, 0
+            ei
+            jmp sky_done
 sky_copy:
-            mvi e, 130
+            mov e, c
             .loop 16
                 mov a, m
                 stax d
-                inx h
+                inr l
                 inr e
             .endloop
+            xra a
+            stax d
             inr d
             mov a, d
             ani 159
             mov d, a
+            mov a, l
+            ora a
+            jnz sky_page
+            inr h
+sky_page:
             dcr b
             jnz sky_copy
+sky_done:
             xra a
             sta map_one
             out 0x10
             ret
 
-; Keep physical rows 190..255 black. Change only the overlay rows
-; crossing the boundary, after erasing the old traffic footprint.
-dashboard_edge:
-            lda old_bottom
-            sui 6
-            mov d, a
-            lda scroll
-            mov b, a
-            mvi a, 66
-            sub b
-            cmp d
-            rz
+; Convert just the crossing scanline between sky and grass. The remaining
+; rows retain their physical keys, including the fixed foreground.
+move_horizon:
+            lda next_ceiling
             mov l, a
+            lda town_bottom
+            cmp l
+            rz
+            ; Change the crossing row and the roofline together. Start
+            ; before the roof scans or after the lowest possible horizon.
+horizon_window:
+            mvi a, 0x80
+            out 8
+            in 9
+            ral
+            in 9
+            ral
+            cpi 86
+            jc horizon_ready
+            ; A lower horizon leaves more time before the roofs scan.
+            sub l
+            jc horizon_window
+.if AUDIT
+            ; Counted first-row stores need extra time before scanout.
+            cpi 69
+.endif
+.if AUDIT == 0
+            cpi 55
+.endif
+            jc horizon_window
+horizon_ready:
+            lda town_bottom
+            cmp l
+            mov b, a
+            mvi a, 1
+            sta sky_dirty
+            lda hill_frames
+            inr a
+            sta hill_frames
+            mvi h, 224
+            mvi a, 255
+            jnc set_sky
+            mov l, b
+            mvi a, 150
+            sub l
+            mov e, a
+            mvi d, 1
+            xra a
+            stax d
+            mvi h, 128
+            call horizon_plane
+            mvi h, 224
+set_sky:
+            call horizon_plane
+            jmp panorama
+horizon_plane:
+            .loop 32
+                mov m, a
+                inr h
+            .endloop
+            ret
+
+; Update at most once per four refreshes. Only the digits and dots
+; change; the instrument faces and the course outline stay in VRAM.
+instruments:
+            lda ticks
+            mov b, a
+            lda hud_tick
             mov c, a
-            mvi b, 255
-            jnc seam_row
-            mov l, d
-            mov c, d
-            mov d, a
+            mov a, b
+            sub c
+            cpi 4
+            rc
+            mov a, b
+            sta hud_tick
+            lda speed
+            mov b, a
+            lda hud_speed
+            cmp b
+            cnz speedometer
+            lda lap_no
+            mov b, a
+            lda hud_lap
+            cmp b
+            jz show_time
+            mov a, b
+            sta hud_lap
+            lxi d, 0xb02e
+            call two_digits
+show_time:
+            lhld seconds
+            mov a, l
+            mov b, a
+            lda hud_time
+            cmp b
+            jz show_map
+            shld hud_time
+            lxi d, 0xae0e
+            mov a, b
+            call three_digits
+show_map:
+            lda hud_first
+            mvi b, 160
+            call unmark
+            lda hud_second
+            mvi b, 160
+            call unmark
+            lda hud_player
+            mvi b, 192
+            call unmark
+            lda pace_one + 1
+            sta hud_first
+            mvi b, 160
+            call mark_car
+            lda pace_two + 1
+            sta hud_second
+            mvi b, 160
+            call mark_car
+            lda shown_travel + 1
+            sta hud_player
+            mvi b, 192
+            jmp mark_car
+unmark:
+            call map_dot
+            mov a, m
+            ora c
+            mov m, a
+            inr l
+            mov a, m
+            ora c
+            mov m, a
+            ret
+mark_car:
+            call map_dot
+            mov a, c
+            cma
+            mov c, a
+            mov a, m
+            ana c
+            mov m, a
+            inr l
+            mov a, m
+            ana c
+            mov m, a
+            ret
+map_dot:
+            ani 254
+            mov e, a
+            mvi d, 0
+            lxi h, course
+            dad d
+            rrc
+            mov e, a
+            dad d
+            mov a, m
+            add b
+            inx h
+            mov e, m
+            inx h
+            mov c, m
+            mov h, a
+            mov l, e
+            ret
+speedometer:
+            mov a, b
+            sta hud_speed
+            add a
+            lxi d, 0xc222
+            call three_digits
+            lda hud_speed
             mvi b, 0
-            jmp seam_row
+            ora a
+            jz gear_done
+gear_loop:
+            inr b
+            cpi 24
+            jc gear_done
+            sui 24
+            jmp gear_loop
+gear_done:
+            push psw
+            mov a, b
+            lxi d, 0xaa22
+            call digit
+            pop psw
+            lxi h, 0xc3ff
+            mvi b, 9
+rpm_bar:
+            mvi l, 11
+            sui 3
+            push psw
+            mvi a, 129
+            jnc rpm_lit
+            mvi a, 255
+rpm_lit:
+            .loop 6
+                mov m, a
+                inr l
+            .endloop
+            pop psw
+            jnc rpm_next
+            xra a
+rpm_next:
+            inr h
+            dcr b
+            jnz rpm_bar
+            ret
+three_digits:
+            mvi b, 100
+            call place
+two_digits:
+            mvi b, 10
+            call place
+            jmp digit
+place:
+            mvi c, 0
+place_loop:
+            cmp b
+            jc place_done
+            sub b
+            inr c
+            jmp place_loop
+place_done:
+            push psw
+            mov a, c
+            call digit
+            pop psw
+            inr d
+            ret
+digit:
+            mov l, a
+            mvi h, 0
+            dad h
+            mov b, h
+            mov c, l
+            dad h
+            dad h
+            dad b
+            lxi b, digits
+            dad b
+            push d
+            .loop 10
+                mov a, m
+                stax d
+                inr e
+                inx h
+            .endloop
+            pop d
+            ret
 
 ; Four more physical rows cross the junction each distance step.
 update_lanes:

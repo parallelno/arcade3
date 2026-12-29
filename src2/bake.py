@@ -503,7 +503,7 @@ def scene_props(t):
     props = []
     for side in (-1, 1):
         age = (t + (8 if side == 1 else 0)) % 16
-        y = 4 + round(age*(29-drop)/15)
+        y = drop + 4 + round(age*(29-drop)/15)
         z = profile(t)[y]
         mid = 128 + ((64-z)*heading*4 + bend*z*(65-z)//2)//256
         n = lanes(t, y)
@@ -511,7 +511,7 @@ def scene_props(t):
         # Leave room for the byte-aligned erase footprints around traffic.
         clearance = (72 if side == 1 else 48) if y >= 12 else 32
         x = mid + side*max(clearance, outside*lane_width(z) + 30 + z//4)
-        if side < 0 and n == 3:
+        if side < 0 and n >= 3:
             x -= 16
         x = (x-8)//8*8
         if not 0 <= x <= 232:
@@ -529,14 +529,69 @@ def blasts():
         yield frame.point(colors + [0]*239)
 
 
+def circuit():
+    # Sample the circuit by distance, from the start line to the finish.
+    points = [(199, 49), (180, 49), (175, 44), (175, 33), (184, 24),
+              (196, 24), (203, 31), (214, 31), (224, 15), (239, 15),
+              (245, 22), (245, 36), (231, 50), (211, 50)]
+    lengths = [math.dist(a, b) for a, b in zip(points, points[1:])]
+    for i in range(128):
+        distance = i * sum(lengths) / 127
+        for j, length in enumerate(lengths):
+            if distance <= length or j == len(lengths)-1:
+                a, b = points[j:j+2]
+                yield tuple(round(x + (y-x)*distance/length) for x, y in zip(a, b))
+                break
+            distance -= length
+
+
+def dashboard():
+    panel = Image.new("L", (256, 64), 3)
+    pen = ImageDraw.Draw(panel)
+    pen.line((0, 0, 255, 0), 2)
+    pen.line((0, 62, 255, 62), 2)
+    for left, right in ((3, 99), (102, 158), (161, 252)):
+        pen.rounded_rectangle((left, 3, right, 59), 5, outline=0)
+    for x, y, label in ((16, 10, "SPEED"), (43, 26, "KMH"), (77, 10, "GEAR"),
+                        (9, 39, "RPM"), (109, 10, "LAP"), (109, 30, "TIME"),
+                        (147, 43, "S"), (169, 8, "CIRCUIT"), (197, 38, "S"), (210, 38, "F")):
+        text(panel, x, y, label, 1, 1)
+    for x in range(24, 96, 8):
+        pen.line((x, 41, x+5, 41), 2 if x >= 80 else 0)
+    route = list(circuit())
+    for width, color in ((9, 1), (7, 3)):
+        pen.line(route, color, width=width, joint="curve")
+    for x, y in route:
+        pen.rectangle((x-1, y, x+1, y+1), 3)
+    for x in (201, 208):
+        for y in range(46, 54):
+            pen.point((x+y%2, y), 1)
+    return panel
+
+
+def instrument_tables():
+    yield "digits:"
+    for value in range(10):
+        glyph = Image.new("1", (8, 10), 1)
+        text(glyph, 1, 0, str(value), 0, 2)
+        yield "    .byte " + ",".join(map(str, glyph.tobytes()[::-1]))
+    yield "course:"
+    for x, y in circuit():
+        mask = 192 >> min(x % 8, 6)
+        yield f"    .byte {x//8}, {62-y}, {mask}"
+
+
 def profile(t):
-    # The ridge replaces distant samples with nearer ones. Past the
-    # summit, stretch the distant road into a valley before leveling off.
+    # The horizon cuts into the distant band. Taper the shift to zero
+    # at physical row 40 so the foreground does not need reprojecting.
+    drop = round(11 * (1 - math.cos(math.pi * min(t, 96) / 48)))
+    # A step that shifts the town holds the crest shape constant.
+    strength = min(t, 96-t) - drop
     depths = []
     for y in range(40):
-        crest = max(0, (48 - abs(t - 48) - 2 * y) // 4)
         valley = max(0, (28 - abs(t - 100) - abs(20 - y) * 3 // 2) // 4)
-        depths.append(y + crest - valley)
+        crest = min(y//2, max(0, (strength*9 - 6*y)//13))
+        depths.append(-1 if y < drop else y - crest - valley)
     return depths
 
 
@@ -548,12 +603,14 @@ def profiles(early, positions=None, visible=None):
         step = (t - early) % 128
         depths = profile(step)
         previous = profile((step - 1) % 128)
-        assert max(abs(a - b) for a, b in zip(depths, previous)) <= 1
+        drop = depths.count(-1)
         record = bytearray(64)
         # Bit 7 selects the slow path for skipped, repeated or remapped
         # samples. Bit 6 draws twice; the low bits address previous[y].
         record[:40] = bytes([128]) * 40
         for y, z in enumerate(depths):
+            if z < 0:
+                continue
             assert depths.count(z) <= 2
             if record[z] != 128:
                 record[z] |= 192
@@ -567,8 +624,7 @@ def profiles(early, positions=None, visible=None):
         # two-pixel movement it otherwise induces around the middle rows.
         heading = min(60, sweep + (sweep + 2) // 5) * (1 if phase < 128 else -1)
         bend = -round(heading / 6)
-        drop = round(11 * (1 - math.cos(math.pi * min(t, 96) / 48)))
-        struct.pack_into("<bBBb", record, 40, -drop, 130, heading & 255, bend)
+        struct.pack_into("<bBBb", record, 40, -drop, 130-drop, heading & 255, bend)
         record[52] = (4*round(heading/10)) % 256
         record[53] = 1 if t < 5 else 2 if t >= 122 else 0
         for i, (sprite, x, bottom) in enumerate(scene_props(t)):
@@ -578,17 +634,16 @@ def profiles(early, positions=None, visible=None):
         for slot in range(2):
             vehicle = ((t+1)//16 + slot) % 4
             z = DEPTHS[(t+1)%16 + (0 if slot else 16)]
-            z -= round(drop * max(0, z - 20) / 37)
             y = next((i for i, depth in enumerate(depths) if depth >= z), z)
-            if z < depths[0]:
-                y = 2 * (z - depths[0])
-            assert y + 6 <= 64 - drop
+            if z < depths[drop]:
+                y = drop + 2 * (z - depths[drop])
+            assert y + 6 <= 64
             # The tire contact is five rows below the depth anchor. Use
             # that row's actual projected width and bend, even on hills.
-            contact = max(0, y+5)
+            contact = max(drop, y+5)
             ground = depths[contact] if contact < 40 else contact
             side = 1 if vehicle & 1 else -1
-            pose = 3 + sum(z >= limit for limit in (10, 24, 40))
+            pose = 3 + sum(min(z, y-drop) >= limit for limit in (10, 24, 40))
             width = (pose-2)*8
             curve = (128+heading)*256 + bend*ground*(65-ground)//2
             # Anchor to the rendered center, then round the lane offset
@@ -598,7 +653,7 @@ def profiles(early, positions=None, visible=None):
                   for pan in range(-10, 11)]
             assert 0 <= min(xs) <= max(xs) and max(xs)//4 + pose-1 <= 32
             columns.append(xs)
-            height = min((6, 10, 16, 22)[pose-3], 6+y)
+            height = min((6, 10, 16, 22)[pose-3], 6+y-drop)
             if visible is not None and height > 0:
                 visible[vehicle].update((pose, height, 2*(x%4)) for x in xs)
             struct.pack_into("<BBB", record, 44+slot*3, 124-y, pose, FLEET[vehicle][1] >> 8)
@@ -627,7 +682,7 @@ def refresh_tables(road):
         previous = profile((t - 1) % 128) + list(range(40, 64))
         for y, (z, w) in enumerate(zip(current, previous)):
             n, old = lanes(t, y), lanes(t - 1, y)
-            if (n, z) == (old, w):
+            if z < 0 or (n, z) == (old, w):
                 continue
             positions = set()
             for pan in range(-10, 11):
@@ -639,7 +694,8 @@ def refresh_tables(road):
                     pose = (mid & 6) + (((PAINT[z]-8*t-b)&8)>>3)
                     mark = ((PAINT[w]-8*t-a)&8)>>3
                     changes = updates.setdefault((z, n, pose), set())
-                    seq = transition(road[n,z], pose, (before-mid)//2, mark, road[old,w])
+                    old_row = road[old,w] if w >= 0 else [[bytes(64)]*2]*8
+                    seq = transition(road[n,z], pose, (before-mid)//2, mark, old_row)
                     for x, *values in seq:
                         changes.update((x+i, v) for i, v in enumerate(values)
                                        if 0 <= mid//8+x%96+i-32 < 32)
@@ -663,6 +719,13 @@ def refresh_tables(road):
 
 def bake():
     OUT.mkdir(exist_ok=True)
+    panel = dashboard()
+    data = bytearray()
+    for bit in (2, 1):
+        layer = panel.point(lambda v: 255 if v & bit else 0, "1").tobytes()
+        for x in range(32):
+            data.extend(layer[x::32][::-1])
+    (OUT / "PANEL.BIN").write_bytes(data)
     road = {}
     for n in (2, 3, 4):
         rows = list(road_rows(n))
@@ -757,7 +820,7 @@ def bake():
     for index, offset, art in (
         (0, 0x1200, assemble("START", list(gate_code(False)))),
         (0, 0x1a00, assemble("CLEAR", list(gate_code(False, clear=True)))),
-        (4, 0x1500, assemble("FINISH", list(gate_code(True)))),
+        (4, 0x1800, assemble("FINISH", list(gate_code(True)))),
         (8, 0x1500, assemble("BLAST", car_code(vehicle=-1))),
         (9, 0x1600, assemble("PROPS", [".org 0xf600", *prop_code(12)])),
     ):
@@ -782,7 +845,7 @@ def bake():
     table.extend(prop_code(0))
     table.append("read_profile:")
     table.extend(["    di", "    sphl"])
-    for field, size in (("destinations", 40), ("next_scroll", 2), ("heading", 2),
+    for field, size in (("destinations", 40), ("next_height", 2), ("heading", 2),
                         ("traffic_y", 8), ("next_sky", 10)):
         for i in range(0, size, 2):
             table.append("    pop h")
@@ -791,6 +854,7 @@ def bake():
             else:
                 table.append(f"    shld {field} + {i}")
     table.extend(["profile_sp: lxi sp, 0", "    ei", "    jmp profile_done"])
+    table.extend(instrument_tables())
     (OUT / "scanlines.asm").write_text("\n".join(table) + "\n", encoding="ascii")
 
 
