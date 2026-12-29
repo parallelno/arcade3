@@ -25,6 +25,12 @@ player:     .byte 255
 traffic:    .word 0
 traffic_pose: .byte 0
 direction:  .byte 0
+shown_hill: .byte 0
+scroll:     .byte 0
+ceiling:    .byte 130
+hill_step:  .byte 0
+next_scroll: .byte 0
+next_ceiling: .byte 130
 
 start:
             di
@@ -112,6 +118,9 @@ apply:
             dad h
             xchg
             lhld travel
+            mov a, h
+            ani 127
+            sta hill_step
             dad h
             dad h
             mov a, h
@@ -200,6 +209,8 @@ project:
             shld shown_x
             lda phase
             sta shown_phase
+            lda hill_step
+            sta shown_hill
 .if AUDIT
             lhld writes
             shld shown_writes
@@ -291,6 +302,17 @@ second_disk:
 ; Map only $8000..$9fff for the car routines. The road remains on display
 ; while ordinary writes reach the two now-unmapped overlay planes.
 draw_cars:
+            lda hill_step
+            add a
+            mov e, a
+            mvi d, 0
+            lxi h, hill
+            dad d
+            mov a, m
+            sta next_scroll
+            inx h
+            mov a, m
+            sta next_ceiling
             lda direction
             sta next_player
             lda phase
@@ -358,11 +380,21 @@ sized:
             shld next_traffic
             xchg
             lhld traffic
+            lda next_scroll
+            mov c, a
+            lda scroll
+            cmp c
+            jnz scroll_change
             lda next_player
             mov c, a
             lda player
             cmp c
             jnz repaint
+            lda next_ceiling
+            mov c, a
+            lda ceiling
+            cmp c
+            jnz moved_car
             mov a, h
             cmp d
             jnz moved_car
@@ -385,7 +417,7 @@ intersects:
             cpi 8
             jnc separate
             mov a, l
-            cpi 96
+            cpi 100
             ret
 separate:
             ora a
@@ -393,9 +425,24 @@ separate:
 repaint:
             mvi a, 1
             sta redraw_player
-            mvi c, 194
+            mvi c, 202
+            jmp protected
+scroll_change:
+            ; Commit before the display latches port 3, or after the cars pass.
+            mvi a, 1
+            sta redraw_player
+            mvi c, 218
 protected:
             call safe
+            lda scroll
+            mov b, a
+            mvi a, 72
+            sub b
+            sta clear_col + 1
+            lda next_scroll
+            sta scroll
+            cma
+            out 3
             mvi a, 64
             out 0x10
             lhld traffic
@@ -406,11 +453,21 @@ protected:
             adi 4
             call sprite
 new_car:
+            call crest
+            lda scroll
+            mov b, a
+            mvi a, 72
+            sub b
+            mov b, a
+            lda clear_col + 1
+            cmp b
+            jnz erase_player
             lda next_player
             mov c, a
             lda player
             cmp c
             jz draw_traffic
+erase_player:
             lxi h, 0xae48
             mvi c, 2
 clear_plane:
@@ -433,11 +490,16 @@ draw_traffic:
             shld traffic
             lda next_pose
             sta traffic_pose
-            call sprite
+            call draw_visible
             lda redraw_player
             ora a
             jz cars_done
-            lxi h, 0xae48
+            lda scroll
+            mov b, a
+            mvi a, 72
+            sub b
+            mov l, a
+            mvi h, 0xae
             lda next_player
             sta player
             call sprite
@@ -445,6 +507,30 @@ cars_done:
             xra a
             out 0x10
             ret
+draw_visible:
+            cpi 5
+            jnc sprite
+            mov b, a
+            lda ceiling
+            sub l
+            rc
+            rz
+            mov c, a
+            mov a, b
+            cpi 4
+            mov a, c
+            jz medium
+            cpi 6
+            jnc full_traffic
+            adi 10
+            jmp sprite
+medium:
+            cpi 10
+            jnc full_traffic
+            adi 15
+            jmp sprite
+full_traffic:
+            lda traffic_pose
 sprite:
             add a
             mov c, a
@@ -456,11 +542,41 @@ sprite:
             mov d, a
             push d
             mov d, l
+            lda ceiling
+            mov e, a
             mvi b, 0
             ret
 
-; PIT 2 in 128-tick units. Wait for the beam to pass the whole car band
-; or allow 40 units before the horizon (84 when redrawing the player).
+; Black out only newly occluded rows. The baked road continues behind
+; this overlay, so revealing a row needs no new transition or bitmap.
+crest:
+            lda next_ceiling
+            mov c, a
+            lda ceiling
+            cmp c
+            rz
+            mov l, a
+            mvi b, 255
+            jnc hide_rows
+            mov l, c
+            mov c, a
+            mvi b, 0
+hide_rows:
+            dcr l
+            mvi h, 0xa0
+            .loop 64
+                mov m, b
+                inr h
+            .endloop
+            mov a, l
+            cmp c
+            jnz hide_rows
+            lda next_ceiling
+            sta ceiling
+            ret
+
+; PIT 2 in 128-tick units. Include the five-row scroll excursion and
+; extra time for clipping, crest updates and an overlapping player.
 safe:
             mvi a, 0x80
             out 8
@@ -468,7 +584,7 @@ safe:
             ral
             in 9
             ral
-            cpi 55
+            cpi 50
             rc
             cmp c
             rnc
@@ -490,7 +606,8 @@ init:
             in 2
             cma
             mov b, a
-            mvi a, 255
+            lda scroll
+            cma
             out 3
             lda ticks
             inr a

@@ -111,8 +111,11 @@ def cars():
 def car_code():
     # Byte-aligned traffic is drawn first. Masked player pixels go on top.
     sprites = list(cars())
-    code = [".org 0x8000", "    .word " + ", ".join(f"car_{i}" for i in range(11))]
-    for index, sprite in enumerate(sprites + sprites[3:]):
+    # Traffic emerges roof first: clip the bottom, not the top of the car.
+    partial = [car.crop((0, 0, car.width, h)) for car in sprites[3:5] for h in range(1, car.height)]
+    frames = sprites + sprites[3:] + partial
+    code = [".org 0x8000", "    .word " + ", ".join(f"car_{i}" for i in range(len(frames)))]
+    for index, sprite in enumerate(frames):
         code.append(f"car_{index}:")
         for plane, bit in enumerate((2, 1)):
             if plane:
@@ -122,10 +125,13 @@ def car_code():
                     code.append("    inr h")
                 code.append("    mov l, d")
                 for y in reversed(range(sprite.height)):
+                    # Clip the old footprint to the previously visible road.
+                    if index in (7, 8):
+                        code.extend(["    mov a, l", "    cmp e", f"    jnc clipped_{index}_{plane}_{x}"])
                     pixels = [sprite.getpixel((x + j, y)) for j in range(8)]
                     mask = sum(128 >> j for j, p in enumerate(pixels) if not p)
                     value = sum(128 >> j for j, p in enumerate(pixels) if p & bit)
-                    if index >= 7:
+                    if 7 <= index < 11:
                         code.append("    mov m, b")
                     elif index < 3 and mask:
                         if mask != 255:
@@ -137,6 +143,8 @@ def car_code():
                         code.append(f"    mvi m, {value}" if value else "    mov m, b")
                     if y:
                         code.append("    inr l")
+                if index in (7, 8):
+                    code.append(f"clipped_{index}_{plane}_{x}:")
         code.append("    ret")
     return code
 
@@ -182,7 +190,16 @@ def bake():
     if len(actors) > 8192:
         raise ValueError("Car code exceeds $8000..$9fff")
     (OUT / "DRIVERS.BIN").write_bytes(actors + bytes(len(actors) % 2))
-    table = ['drivers_name: .text "DRIVERS BIN"',
+    # Index the profile by whole distance units, independent of render rate.
+    hill = []
+    for t in range(128):
+        rise = min(5, t // 6) if t < 36 else max(-5, 5 - (t - 36) // 3)
+        if t >= 80:
+            rise = min(0, -5 + (t - 80) // 6)
+        hidden = max(0, min(14, t - 30, 66 - t))
+        hill.extend((rise, 130 - hidden))
+    table = ["hill: .byte " + ", ".join(map(str, hill)),
+             'drivers_name: .text "DRIVERS BIN"',
              f"drivers_load: .word drivers_name, 0x8000, {len(actors) + len(actors) % 2}",
              "    .byte 0"]
     for bank, entries in enumerate(banks):

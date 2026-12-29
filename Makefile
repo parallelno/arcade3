@@ -52,7 +52,7 @@ test: all $(RAW)
 profile: all
 	"$(PYTHON)" src\test.py --profile
 
-.PHONY: road road-test road-run
+.PHONY: road road-test road-run road-profile
 AUDIT := 0
 ROAD_DIR := $(if $(filter 1,$(AUDIT)),build/audit,build)
 ROAD_PATH := $(subst /,\,$(ROAD_DIR))
@@ -73,6 +73,9 @@ road-test: road
 	"$(PYTHON)" src2\test.py
 	$(MAKE) AUDIT=1 road
 	"$(PYTHON)" src2\test.py --audit
+
+road-profile: road
+	"$(PYTHON)" src2\test.py --profile
 
 road-run: road
 	"$(PYTHON)" -c "import json,pathlib; pathlib.Path('build/road-settings.json').write_text(json.dumps(dict(bootPath='boot/boots.bin')))"

@@ -27,6 +27,7 @@ and managed Python. No sibling checkout or video is needed to build.
 .\make.cmd road       # build\road.fdd, road.rom and road.lst
 .\make.cmd road-run   # launch the separate floppy in Devector
 .\make.cmd road-test  # verify VRAM writes and benchmark in v6emul
+.\make.cmd road-profile  # sample CPU usage and frame pacing in v6emul
 ```
 
 Hold **Up** to accelerate, release to coast, **Down** to brake, and
@@ -57,11 +58,21 @@ black independently of the underlying road. The player is masked over
 traffic. PIT 2 protects car erasure and drawing together, checking beam
 position in 128-tick units. Unchanged cars need no redraw.
 
+The hill repeats every 128 distance units. Port 3 scrolls the whole strip
+by up to five rows either way; the player moves oppositely in VRAM to stay
+at screen rows 162..183. The overlay hides up to 14 distant rows and
+reveals traffic roof first. The underlying road keeps its original depth
+mapping, so this simulates a crest without reprojecting the slope.
+
 At maximum speed, alternating steering every 200 refreshes for 1,200
-refreshes, v6emul measured **1,200 renders / 71,884,800 CPU cycles = 50.08 fps**
-at 3 MHz with both cars. This is the display refresh limit, including waits,
-not an estimate of available CPU headroom. The guarded road-only version
-averaged 47.24 fps. `road-test` checks completed road and overlay pixels,
+refreshes, v6emul measured **1,197 renders / 71,884,808 CPU cycles = 49.96 fps**
+at 3 MHz (49.85 while steering), versus 50.08 on the flat track.
+Random PC sampling estimated 32.7% idle and 6.8% in the beam guard,
+versus 35.7% and 6.1% on flat ground. This is average spare time, not
+a per-frame budget: the longest sampled render including waits was
+40.4 ms and the largest gap between completions was 49.9 ms. Timing
+samples are spaced 600..1,400 cycles apart. `road-test` saves a climb
+and descent montage to `build\hills.png` and checks road and overlay pixels,
 live car scanout and both RAM disks. It then runs a separate instrumented
 build under `build\audit` to compare road stores with actual changed bytes.
 The release build omits store counting.

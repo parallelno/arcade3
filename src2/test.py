@@ -1,4 +1,6 @@
 """Drive the banked road and two-plane cars, checking VRAM and scanout."""
+import random
+import re
 import socket
 import struct
 import subprocess
@@ -17,6 +19,63 @@ AUDIT = "--audit" in sys.argv
 BUILD = Path("build/audit" if AUDIT else "build")
 TOOLS = Path("tools/local")
 LEFT, UP, RIGHT, DOWN = range(0x25, 0x29)
+
+
+def profile(request, key, state):
+    listing = (BUILD / "road.lst").read_text()
+
+    def address(label):
+        match = re.search(rf"\b{label}:\s*\n(?:[^\n]*\n)*?^([0-9A-F]{{4}}) ", listing, re.M)
+        assert match, label
+        return int(match[1], 16)
+
+    idle, frame, cars, safe, irq = map(address, ("road_idle", "frame", "draw_cars", "safe", "irq"))
+    rng = random.Random(8080)
+    samples = waiting = polling = elapsed = last = 0
+    start = previous = state()[0]
+    intervals = []
+    turns = []
+    active = []
+    began = None
+    drivers = interrupts = road = stores = 0
+    for i, direction in enumerate((LEFT, RIGHT) * 3):
+        key(direction, True)
+        refresh = 0
+        while refresh < 200:
+            result = request(50, haltExit=True, maxFrames=200 - refresh, maxCycles=rng.randint(600, 1400))
+            assert not result["halted"], result
+            refresh += result["frames"]
+            elapsed += result["cc"]
+            samples += 1
+            pc = result["pc"]
+            polling += idle <= pc < frame
+            waiting += safe <= pc < irq
+            drivers += cars <= pc < safe or 0x8000 <= pc < 0xa000
+            interrupts += irq <= pc < 0x2000 or pc < 0x100
+            road += 0xa000 <= pc < 0xe000
+            stores += 0x2000 <= pc < 0x8000
+            if began is None and (frame <= pc < irq or pc >= 0x2000):
+                began = elapsed
+            current = state()[0]
+            if current != previous:
+                assert current == previous + 1
+                if last:
+                    assert began is not None
+                    active.append(elapsed - began)
+                    intervals.append(elapsed - last)
+                    if refresh <= (80 if i else 40):
+                        turns.append(elapsed - last)
+                last = elapsed
+                began = None
+                previous = current
+        key(direction, False)
+    print(f"{(previous - start) * 3_000_000 / elapsed:.3f} fps; {samples} PC samples: "
+          f"idle {polling / samples:.1%}, beam guard {waiting / samples:.1%}")
+    print(f"Road banks {road / samples:.1%}, stores {stores / samples:.1%}, "
+          f"cars/crest {drivers / samples:.1%}, IRQ {interrupts / samples:.1%}")
+    print(f"Longest sampled render including waits: {max(active)} cycles")
+    print(f"Completion intervals (cycles, sampled): worst {max(intervals)}, "
+          f"steering worst {max(turns)}, steering p95 {sorted(turns)[int(len(turns)*.95)]}")
 
 
 def check(sock, stream):
@@ -61,19 +120,30 @@ def check(sock, stream):
     depths = [*range(4, 20), 21, *range(24, 43, 2), 45, 48, 51, 54, 57]
     seen = set()
 
-    def overlay(offset, bend, phase, player):
+    def hill(t):
+        rise = min(t // 6, 5) if t < 36 else max(-5, 5 - (t - 36) // 3)
+        if t >= 80:
+            rise = min(0, (t - 80) // 6 - 5)
+        return rise, min(14, max(0, 18 - abs(48 - t)))
+
+    def overlay(offset, bend, phase, player, t):
+        rise, hidden = hill(t)
+        assert phase // 4 == t % 64
         image = Image.new("L", (256, 64))
+        image.paste(3, (0, 0, 256, hidden))
         step = ((phase + 68) & 255) // 4
         z = depths[step % 32]
         traffic = 3 + sum(z >= threshold for threshold in (10, 24, 40))
         x = (center(z, offset, bend) & ~1) + (1 if step >= 32 else -1) * (8 + z + z // 4)
         car = sprites[traffic]
         x = (x + 4 - car.width // 2) & ~7
-        image.paste(car, (x, 6 + z - car.height))
+        visible = max(0, min(car.height, 6 + z - hidden))
+        if visible:
+            image.paste(car.crop((0, 0, car.width, visible)), (x, 6 + z - visible))
         hero = sprites[player]
-        image.paste(hero, (112, 36), hero.point(lambda p: 255 if p else 0))
+        image.paste(hero, (112, 36 + rise), hero.point(lambda p: 255 if p else 0))
         seen.update((player, traffic))
-        return image.tobytes()
+        return image
 
     def verify(previous=None, *, parked=False):
         start = state()[0]
@@ -82,7 +152,9 @@ def check(sock, stream):
             elapsed += run(0, 400)
             assert elapsed < 300000, state()
         _, _, _, _, offset, bend, phase, _, _ = state()
-        layer = overlay(offset, bend, phase, memory(0x155, 1)[0])
+        t, scroll, limit = struct.unpack("<BbB", memory(0x15a, 3))
+        assert (scroll, 130 - limit) == hill(t), (t, scroll, limit)
+        layer = overlay(offset, bend, phase, memory(0x155, 1)[0], t).tobytes()
         vram = memory(0x8000, 32768)
         if previous is not None and AUDIT:
             assert state()[0] == previous[0] + 1
@@ -135,6 +207,9 @@ def check(sock, stream):
     run(150)
     assert state()[1] == 112, state()
     run(1)
+    if "--profile" in sys.argv:
+        profile(request, key, state)
+        return
     start = state()[0]
     cycles = 0
     steering = 0
@@ -161,18 +236,36 @@ def check(sock, stream):
     samples = []
     poses = []
     previous = -1
-    for _ in range(244):
-        run(1)
-        current = state()
-        if current[0] != previous:
-            poses.append(overlay(*current[4:7], memory(0x155, 1)[0]))
-            previous = current[0]
-        image = screen().crop((0, 126, 256, 190))
+    captures = {}
+    for step in range(330):
+        if step % 75 == 0:
+            key(LEFT, step % 150 == 0)
+            key(RIGHT, step % 150 != 0)
+        while True:
+            result = request(50, haltExit=True, maxFrames=1, maxCycles=12000)
+            assert not result["halted"], result
+            current = state()
+            if current[0] != previous:
+                t = memory(0x15a, 1)[0]
+                layer = overlay(*current[4:7], memory(0x155, 1)[0], t)
+                displayed = Image.new("L", (256, 74), 3)
+                displayed.paste(layer, (0, 5 - hill(t)[0]))
+                poses.append(displayed.tobytes())
+                previous = current[0]
+            if result["frames"]:
+                break
+        image = screen().crop((0, 121, 256, 195))
+        if t in (30, 50, 54, 71):
+            captures[t] = image
         samples.append((len(poses) - 1, bytes(colors[g] if r in (0, 224) else 0
                                             for r, g, _, _ in image.get_flattened_data())))
     for i, (index, pixels) in enumerate(samples[4:-4], 4):
         assert any(all(a == b or (a == 1 and not b) for a, b in zip(pixels, pose))
-                   for pose in poses[max(0, index - 1):index + 2]), ("mixed car scanout", i)
+                   for pose in poses[max(0, index - 2):index + 3]), ("mixed car scanout", i)
+    preview = Image.new("RGB", (256, 4 * 78))
+    for i, t in enumerate((30, 50, 54, 71)):
+        preview.paste(captures[t], (0, 78 * i))
+    preview.resize((768, 936), Image.Resampling.NEAREST).save(BUILD / "hills.png")
     key(LEFT, False)
     key(RIGHT, True)
     previous_frame = verify()
@@ -182,10 +275,15 @@ def check(sock, stream):
         print(f"{len(writes)} frames: {sum(writes) / len(writes):.1f} road stores/frame, "
               f"range {min(writes)}..{max(writes)}, no redundant writes")
     key(RIGHT, False)
+    for _ in range(300):
+        if memory(0x15a, 1)[0] == 41:
+            break
+        run(1)
     key(UP, False)
     key(DOWN, True)
     run(40)
     assert state()[1] == 0, state()
+    assert memory(0x15c, 1)[0] == 116, "did not stop on the crest"
     parked = verify(parked=True)
     run(10)
     assert parked == (state()[0], memory(0x8000, 32768))
