@@ -31,16 +31,27 @@ and managed Python. No sibling checkout or video is needed to build.
 ```
 
 Hold **Up** to accelerate, release to coast, **Down** to brake, and
-**Left / Right** to steer the red car while moving. One white traffic car
+**Left / Right** to steer the red car while moving. Hold a direction for
+nine ticks to enter the sharper pose. Reversing resets the turn animation.
+One white traffic car
 approaches in four sizes and returns in the opposite lane after each pass.
-This is a 256 x 64 rendering experiment, without collisions, skyline,
-dashboard, sound or backbuffer.
+The 256 x 64 road sits below a 256 x 36 skyline. This experiment has
+no collisions, dashboard, sound or backbuffer.
 Boot the floppy, not the ROM: it loads executable code onto two RAM disks.
+
+The build converts `src\skyline.png` into a 1,152-byte, one-bit skyline
+with solid blue sky, white clouds and a dithered town. At boot, the CPU
+copies it from `$D000` in `PATCH0.BIN` to `$8000`. A constant `$E000`
+background selects blue and white, shared with the curbs. The skyline
+scrolls vertically with the hills without per-frame copies. The renderer
+exposes wrapped sky rows during blanking and restores the black lower edge
+after the scroll latch. The town meets the road directly at every offset.
 
 `src2\bake.py` compares the old and new road shapes **at build time**.
 For each of 64 depths it handles four two-pixel alignments, both paint
 states and relative shifts from -6 to +6 pixels. The renderer remembers
-only the previous center and paint bit per row. Unchanged rows are skipped.
+the previous center and paint bit per row, plus the previous depth for
+the 40 hill rows. Unchanged rows are skipped.
 Otherwise the old and new keys select a sequence of calls to resident
 `MVI M,nn` routines. Only changed road bytes are written; there are no road pixel
 reads, bitmap templates or runtime VRAM comparisons.
@@ -52,37 +63,48 @@ offsets, keeping center, slope and slope increment in HL, DE and BC.
 Each bank uses a 256-byte bias table and inline row dispatch to select
 the transition from the previous and current center/paint keys.
 
-Before the road pass, `DRIVERS.BIN` maps at `$8000`. Its depth and bend
+Before the road pass, `DRIVERS.BIN` maps at `$8000` on page 1 of the
+second RAM disk. Its depth and bend
 tables let the CPU project traffic without walking the intervening rows.
 While the beam is scanning, the CPU prepares the next steering, hill and
-traffic state. PIT 2 gates the entire write pass once the beam is below
-the lowest possible car row (under 48 units of 128 ticks). The cars go into
+traffic state. PIT 2 schedules the first 24 depths near the horizon, then
+protects both cars together below the lowest car row (under 52 units of
+128 ticks). Late passes can also draw the cars in the upper border when
+the scroll register needs no change. The cars go into
 `$A000` and `$C000`. The two overlay bits select transparent, white, red or
 black independently of the underlying road. The player is masked over
-traffic. Unchanged cars need no redraw. The road then runs without
-per-line checks, so a late pass can still show a partially updated road
-line. Scheduling behind the beam trades some input latency for regularity:
-new car poses appear on the next scan, not the current one.
+traffic. Unchanged cars need no redraw. The remaining depths follow, with
+the final eight scheduled after the next interrupt. There are no per-line
+beam checks, so the road can still show a partially updated line.
 
 The hill repeats every 128 distance units. Port 3 scrolls the whole strip
 by up to five rows either way; the player moves oppositely in VRAM to stay
-at screen rows 162..183. The overlay hides up to 14 distant rows and
-reveals traffic roof first. The underlying road keeps its original depth
-mapping, so this simulates a crest without reprojecting the slope.
+at screen rows 162..183. The distant 40 rows skip or repeat projected
+depths by up to five samples, changing width, curvature and paint spacing
+together. Traffic uses the inverse mapping and emerges roof first at the
+crest. The nearest 24 rows retain the original flat projection.
+
+`HILL10.BIN` and `HILL11.BIN` hold early and late half-step profiles so
+depth changes don't coincide with bend changes at normal speed.
+`HILL0.BIN` through `HILL9.BIN` contain adjacent-depth transitions in
+the `$8000` and `$E000` windows of the first five road pages. When a
+row changes depth, the renderer stacks addresses of baked store routines,
+then restores VRAM mapping before executing them. All twelve resources
+total 87,086 bytes across the existing two disks.
 
 At maximum speed, alternating steering every 200 refreshes for 1,200
-refreshes, v6emul measured **1,200 renders / 71,884,808 CPU cycles = 50.08 fps**
+refreshes, v6emul measured **1,200 renders / 71,884,800 CPU cycles = 50.08 fps**
 at 3 MHz, including active steering. `road-profile` checks the completion
 counter and compares consecutive screen images at each refresh. No refresh
 lacked a completion (previously 193); neither run had identical consecutive
 scanouts. A completion is not a buffer swap: the old renderer could draw
 parts of a new image before finishing it.
 
-Random PC sampling (600..1,400 cycles apart) estimated 44.9% waiting for
-raster alignment and 0.1% idle. This is not guaranteed per-frame capacity.
-The longest sampled write pass took 23.2 ms and the largest gap between
-completions fell from 49.9 to 36.1 ms. `road-test` saves a climb
-and descent montage to `build\hills.png` and checks road and overlay pixels,
+Random PC sampling (600..1,400 cycles apart) estimated 32.8% waiting for
+raster alignment and 0.2% idle. This is not guaranteed per-frame capacity.
+The longest sampled write pass took 25.5 ms and the largest gap between
+completions was 33.0 ms. `road-test` saves hill and five-pose steering
+montages to `build\hills.png` and `build\turns.png` and checks road and overlay pixels,
 live car scanout and both RAM disks. It then runs a separate instrumented
 build under `build\audit` to compare road stores with actual changed bytes.
 The release build omits store counting.

@@ -39,6 +39,31 @@ hill_step:  .byte 0
 next_scroll: .byte 0
 next_ceiling: .byte 130
 shown_player: .byte 255
+seam_scroll: .byte 5
+close_seam: .byte 0
+map_one:    .byte 0
+map_two:    .byte 0
+paint_phase: .byte 0
+.if paint_phase != 0x165
+            .error "paint phase ABI moved"
+.endif
+destinations:
+            .loop 40
+                .byte 0
+            .endloop
+depth_cache:
+            .byte 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19
+            .byte 20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39
+morph_entry:
+            jmp morph
+.if morph_entry != 0x1b6
+            .error "hill ABI moved"
+.endif
+turn_age:   .byte 0
+turn_side:  .byte 0
+traffic_y:  .byte 0
+pass_tick:  .byte 0
+shown_travel: .word 0
 
 start:
             di
@@ -58,20 +83,51 @@ clear:
             inx h
             cmp h
             jnz clear
-            ; Both overlay bits set select black outside the track.
+            ; The lower band ends exactly at the hardware scroll seam.
             lxi h, 0xa000
 blank:
             mov a, l
-            sui 66
-            cpi 64
-            jc visible
+            cpi 66
+            jnc visible
             mvi m, 255
 visible:
             inx h
             mov a, h
             cpi 0xe0
             jnz blank
-            call initial_road
+            ; One sky bitmap in $8000. Constant $E000 selects blue/white.
+            mvi a, 32
+            out 0x10
+            lxi d, 0xd000
+            mvi h, 0x80
+sky_column:
+            mvi l, 130
+sky_pixel:
+            ldax d
+            mov m, a
+            inx d
+            inr l
+            mov a, l
+            cpi 166
+            jnz sky_pixel
+            inr h
+            mov a, h
+            cpi 160
+            jnz sky_column
+            call 0xd480
+            xra a
+            out 0x10
+            mvi h, 0xe0
+blue_column:
+            mvi l, 130
+blue_pixel:
+            mvi m, 255
+            inr l
+            mov a, l
+            cpi 5
+            jnz blue_pixel
+            inr h
+            jnz blue_column
             ei
 sync:
             lda ticks
@@ -81,6 +137,9 @@ sync:
             lxi b, 0
             jmp project
 road_idle:
+            lda close_seam
+            ora a
+            cnz seal_bottom
             ; Do not count a polling pass as a frame when motion has stopped.
             lhld travel
             dad h
@@ -99,7 +158,7 @@ road_idle:
             cmp b
             jz road_idle
 frame:
-            ; Limit the lateral change to four pixels between completed draws.
+            ; Bound cross-depth transitions to two alignment steps.
             lda steer
             mov b, a
             lda offset
@@ -107,14 +166,12 @@ frame:
             mov a, b
             sub c
             jp positive
-            cpi 252
-            jnc apply
-            mvi a, 252
+            mvi a, 255
             jmp apply
 positive:
-            cpi 5
-            jc apply
-            mvi a, 4
+            ora a
+            jz apply
+            mvi a, 1
 apply:
             add c
             sta offset
@@ -125,7 +182,21 @@ apply:
             dad h
             dad h
             xchg
+            ; Never skip an intermediate depth profile after a late pass.
+            lhld shown_travel
+            mov b, h
+            mov c, l
             lhld travel
+            mov a, l
+            sub c
+            mov a, h
+            sbb b
+            jz step_ready
+            mov h, b
+            mov l, c
+            inr h
+step_ready:
+            shld shown_travel
             mov a, h
             ani 127
             sta hill_step
@@ -133,6 +204,10 @@ apply:
             dad h
             mov a, h
             sta phase
+            .loop 4
+                add a
+            .endloop
+            sta paint_phase
             mov a, h
             rrc
             rrc
@@ -177,14 +252,15 @@ same_bend:
             dad h
             dad d
 project:
+            lda ticks
+            sta pass_tick
 .if AUDIT
             xra a
             sta writes
             sta writes + 1
 .endif
             xchg
-            ; Use the post-beam window for both overlays. The road
-            ; banks can then run continuously while the beam crosses them.
+            ; Start the unguarded distant road before the car band.
             push b
             push d
             call draw_cars
@@ -192,32 +268,68 @@ project:
             pop d
             pop b
             mvi a, 32
+            sta map_one
             out 0x10
             call 0xa800
             mvi a, 33
+            sta map_one
             out 0x10
             call 0xa800
             mvi a, 34
+            sta map_one
             out 0x10
             call 0xa800
+            push b
+            push d
+            push h
+            xra a
+            sta map_one
+            out 0x10
+            call await_band
+            pop h
+            pop d
+            pop b
             mvi a, 35
+            sta map_one
             out 0x10
             call 0xa800
             xra a
+            sta map_one
             out 0x10
+            ; Long passes can span an IRQ. Service the bottom edge while
+            ; both road banks are unmapped, before the last row scans.
+            lda close_seam
+            ora a
+            cnz seal_midpass
             mvi a, 32
+            sta map_two
             out 0x11
             call 0xa800
             mvi a, 33
+            sta map_two
             out 0x11
             call 0xa800
             mvi a, 34
+            sta map_two
             out 0x11
             call 0xa800
+            ; Leave the last foreground bank for the next upper border.
+            ; Even a very light pass then samples fresh steering next time.
+            push h
+            lda pass_tick
+            mov h, a
+wait_foreground:
+            lda ticks
+            cmp h
+            jz wait_foreground
+foreground_ready:
+            pop h
             mvi a, 35
+            sta map_two
             out 0x11
             call 0xa800
             xra a
+            sta map_two
             out 0x11
             lda player
             sta shown_player
@@ -273,19 +385,7 @@ second_disk:
 ; Map only $8000..$9fff for the car routines. The road remains on display
 ; while ordinary writes reach the two now-unmapped overlay planes.
 draw_cars:
-            mvi a, 64
-            out 0x10
-            lda hill_step
-            add a
-            mov e, a
-            mvi d, 0
-            lxi h, hill
-            dad d
-            mov a, m
-            sta next_scroll
-            inx h
-            mov a, m
-            sta next_ceiling
+            call load_profile
             lda direction
             sta next_player
             lda phase
@@ -393,10 +493,22 @@ sized:
             ani 31
             ori 160
             mov h, a
-            mvi a, 124
-            sub e
+            lda traffic_y
             mov l, a
             shld next_traffic
+            xra a
+            sta map_two
+            out 0x11
+await_horizon:
+            mvi a, 0x80
+            out 8
+            in 9
+            ral
+            in 9
+            ral
+            cpi 110
+            jnc await_horizon
+            ret
 await_band:
             ; Projection is ready. Start VRAM writes behind the lowest
             ; car row, even on frames with no changes to the overlay.
@@ -406,13 +518,26 @@ await_band:
             ral
             in 9
             ral
-            cpi 48
+            cpi 52
             jc commit_cars
+            ; A long preceding pass can put us in the next upper border.
+            ; Use that window only if we need no new port-3 latch.
+            cpi 185
+            jc band_busy
+            lda next_scroll
+            mov c, a
+            lda scroll
+            cmp c
+            jz commit_cars
+band_busy:
             lhld waits
             inx h
             shld waits
             jmp await_band
 commit_cars:
+            mvi a, 65
+            sta map_two
+            out 0x11
             lhld next_traffic
             xchg
             lhld traffic
@@ -429,6 +554,11 @@ commit_cars:
             lda next_ceiling
             mov c, a
             lda ceiling
+            cmp c
+            jnz moved_car
+            lda next_pose
+            mov c, a
+            lda traffic_pose
             cmp c
             jnz moved_car
             mov a, h
@@ -478,7 +608,8 @@ protected:
             adi 4
             call sprite
 new_car:
-            call crest
+            lda next_ceiling
+            sta ceiling
             lda scroll
             mov b, a
             mvi a, 72
@@ -530,7 +661,8 @@ draw_traffic:
             call sprite
 cars_done:
             xra a
-            out 0x10
+            sta map_two
+            out 0x11
             ret
 draw_visible:
             cpi 5
@@ -572,32 +704,80 @@ sprite:
             mvi b, 0
             ret
 
-; Black out only newly occluded rows. The baked road continues behind
-; this overlay, so revealing a row needs no new transition or bitmap.
-crest:
-            lda next_ceiling
+; The first eight pixels still use the previous scroll at the latch.
+; Expose new sky during blanking, but restore black only after line zero.
+seal_midpass:
+            push h
+            push d
+            push b
+            call seal_bottom
+            pop b
+            pop d
+            pop h
+            ret
+seal_bottom:
+            mvi a, 0x80
+            out 8
+            in 9
+            ral
+            in 9
+            ral
+            cpi 190
+            jnc seal_bottom
+            xra a
+            sta close_seam
+            lda scroll
+            adi 5
             mov c, a
-            lda ceiling
+            lda seam_scroll
+            cmp c
+            rnc
+            mov d, a
+            mvi b, 255
+            mov a, c
+            jmp seam_start
+scroll_seam:
+            lda scroll
+            adi 5
+            mov c, a
+            lda seam_scroll
             cmp c
             rz
-            mov l, a
-            mvi b, 255
-            jnc hide_rows
-            mov l, c
+            jnc expose_sky
+            mvi a, 1
+            sta close_seam
+            ret
+expose_sky:
+            mov d, c
             mov c, a
+            ; IRQ can interrupt executable road banks over both overlay planes.
+            xra a
+            out 0x10
+            out 0x11
             mvi b, 0
-hide_rows:
+            mov a, d
+            call seam_start
+            lda map_one
+            out 0x10
+            lda map_two
+            out 0x11
+            ret
+seam_start:
+            sta seam_scroll
+            mvi a, 5
+            sub d
+            mov l, a
+seam_row:
             dcr l
             mvi h, 0xa0
             .loop 64
                 mov m, b
                 inr h
             .endloop
-            mov a, l
+            inr d
+            mov a, d
             cmp c
-            jnz hide_rows
-            lda next_ceiling
-            sta ceiling
+            jnz seam_row
             ret
 
 irq:
@@ -616,6 +796,11 @@ init:
             lda scroll
             cma
             out 3
+            push b
+            push d
+            call scroll_seam
+            pop d
+            pop b
             lda ticks
             inr a
             sta ticks
@@ -664,7 +849,7 @@ moved:
             cpi 64
             jnz straight
             mvi a, 2
-            sta direction
+            call turning
             lda steer
             cpi 216
             jz done
@@ -672,7 +857,7 @@ moved:
             jmp store
 left:
             mvi a, 1
-            sta direction
+            call turning
             lda steer
             cpi 40
             jz done
@@ -683,6 +868,7 @@ store:
 straight:
             xra a
             sta direction
+            sta turn_side
 done:
             pop h
             pop b
@@ -719,7 +905,7 @@ color:
 initialized:
             ret
 
-palette:    .byte 42,14,255,255,15,15,0,0,155,255,255,255,15,15,0,0
+palette:    .byte 42,217,255,255,15,15,0,0,155,255,255,255,15,15,0,0
 bends:      .byte 0,1,2,3,4,3,2,1,0,-1,-2,-3,-4,-3,-2,-1
 offset:     .byte 0
 bend:       .byte 0
@@ -750,14 +936,12 @@ load_next:
             jnz load_next
             xra a
             out 0x11
-            mvi a, 64
-            out 0x10
+            mvi a, 65
+            out 0x11
             lxi h, drivers_load
             call fdd_load
             jc disk_error
-            xra a
-            out 0x10
-            ret
+            jmp load_hills
 disk_error:
             mvi a, 0x88
             out 0
@@ -782,3 +966,211 @@ mem_copy:
             ret
 .include "os/v6_fdd.asm"
 .include "scanlines.asm"
+
+turning:
+            mov b, a
+            lda turn_side
+            cmp b
+            jz held_turn
+            mov a, b
+            sta turn_side
+            mvi a, 8
+            sta turn_age
+held_turn:
+            lda turn_age
+            ora a
+            jz sharp_turn
+            dcr a
+            sta turn_age
+            mov a, b
+            sta direction
+            ret
+sharp_turn:
+            mov a, b
+            adi 24
+            sta direction
+            ret
+
+load_hills:
+            lxi h, hill_load_0
+            mvi b, 12
+hill_file:
+            xra a
+            out 0x11
+            out 0x10
+            push b
+            push h
+            lxi d, 7
+            dad d
+            mov c, m
+            inx h
+            mov a, m
+            ora a
+            mov a, c
+            jnz hill_disk_two
+            out 0x10
+            jmp hill_read
+hill_disk_two:
+            out 0x11
+hill_read:
+            pop h
+            push h
+            call fdd_load
+            jc disk_error
+            pop h
+            pop b
+            lxi d, hill_load_1 - hill_load_0
+            dad d
+            dcr b
+            jnz hill_file
+            xra a
+            out 0x10
+            out 0x11
+            ret
+
+load_profile:
+            lda phase
+            ani 2
+            rrc
+            ori 66
+            sta map_two
+            out 0x11
+            lda hill_step
+            mov l, a
+            mvi h, 0
+            .loop 6
+                dad h
+            .endloop
+            mov a, h
+            ori 128
+            mov h, a
+            lxi d, destinations
+            .loop 40
+                mov a, m
+                stax d
+                inx h
+                inr e
+            .endloop
+            mov a, m
+            sta next_scroll
+            inx h
+            mov a, m
+            sta next_ceiling
+            inx h
+            mov a, m
+            sta traffic_y
+            mvi a, 65
+            sta map_two
+            out 0x11
+            ret
+
+; A = new key, B = depth with bit 7 selecting the shallower transition.
+; Keep the current $A000 code bank mapped. Stack the store addresses
+; from the extra window, then unmap it before touching either road plane.
+morph:
+            push d
+            mov c, a
+            mov a, l
+            sui 121
+            mov l, a
+            mvi a, 150
+            sub l
+            sta morph_y + 1
+            mov a, c
+            rrc
+            rrc
+            rrc
+            ani 31
+            sta morph_column + 1
+            mov a, c
+            ani 254
+            mov d, a
+            mov a, m
+            mov m, c
+            sub d
+            adi 4
+            add a
+            mov e, a
+            mvi d, 0
+            mov a, b
+            ani 7
+            rlc
+            rlc
+            rlc
+            mov l, a
+            mov a, c
+            ani 7
+            ora l
+            add a
+            mov l, a
+            mov a, b
+            ora a
+            mvi h, 128
+            mvi c, 64
+            jp choose_disk
+            mvi h, 224
+            mvi c, 128
+choose_disk:
+            lda map_one
+            ora a
+            jz morph_second
+            ora c
+            sta map_one
+            out 0x10
+            jmp morph_list
+morph_second:
+            lda map_two
+            ora c
+            sta map_two
+            out 0x11
+morph_list:
+            mov c, m
+            inr l
+            mov b, m
+            mov h, b
+            mov l, c
+            dad d
+            mov c, m
+            inx h
+            mov b, m
+            mov h, b
+            mov l, c
+            lxi b, morph_done
+            push b
+morph_push:
+            mov c, m
+            inx h
+            mov a, m
+            inx h
+            mov b, a
+            ora a
+            jm morph_last
+            push b
+            jmp morph_push
+morph_last:
+            ani 127
+            mov b, a
+            push b
+            lda map_one
+            ani 63
+            sta map_one
+            out 0x10
+            lda map_two
+            ani 63
+            sta map_two
+            out 0x11
+morph_column:
+            mvi d, 0
+morph_y:
+            mvi l, 0
+            lxi b, 0
+            ret
+morph_done:
+.if AUDIT
+            lhld writes
+            dad b
+            shld writes
+.endif
+            pop d
+            pop b
+            ret
