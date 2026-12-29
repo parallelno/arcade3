@@ -31,29 +31,31 @@ and managed Python. No sibling checkout or video is needed to build.
 
 Hold **Up** to accelerate, release to coast, **Down** to brake, and
 **Left / Right** to steer while moving. The only display is the 256 x 64
-road strip. There are no cars, skyline, dashboard, sound, RAM disks or
-backbuffer. The boot floppy contains only the program.
+road strip. There are no cars, skyline, dashboard, sound or backbuffer.
+Boot the floppy, not the ROM: it loads executable code onto two RAM disks.
 
-`src2\bake.py` uses the main game's geometry at build time. It emits
-`build\scanlines.asm` with 64 depths, two paint states and four two-pixel
-alignments. Each directory entry selects executable code, not a bitmap.
-After seeding the solid asphalt once, the renderer caches only the projected
-center and paint bit per row. Unchanged rows are skipped. For changed rows
-the generator limits the code to bytes that could differ given the maximum
-steering and bend step. These include the old and new edges and lane dashes.
-Each baked `MVI A,nn` is compared directly with VRAM using `CMP M` before
-storing, so unchanged bytes are not rewritten. At rest the renderer idles.
-The first IRQ starts PIT 2. Before each changed row the renderer checks
-the beam in 128-tick units
-and waits if the beam is too close. This protects individual scanlines,
-not an atomic swap of the entire road.
+`src2\bake.py` compares the old and new road shapes **at build time**.
+For each of 64 depths it handles four two-pixel alignments, both paint
+states and relative shifts from -6 to +6 pixels. The renderer remembers
+only the previous center and paint bit per row. Unchanged rows are skipped.
+Otherwise the old and new keys select a sequence of calls to resident
+`MVI M,nn` routines. Only changed bytes are written; there are no pixel
+reads, bitmap templates or runtime VRAM comparisons.
+
+`PATCH0.BIN` through `PATCH7.BIN` each cover eight rows. Four banks per
+disk map at `$A000..$DFFF`, so the road uses `$8000` and `$E000` for direct
+screen writes. The CPU executes the transition sequences in place. The
+first IRQ starts PIT 2. Before each changed row the renderer checks the
+beam in 128-tick units and waits if necessary. This protects individual
+scanlines, not an atomic swap of the entire road. At rest the renderer idles.
 
 At maximum speed, alternating steering every 200 refreshes for 1,200
-refreshes, v6emul measured **735 renders / 71,884,796 CPU cycles = 30.67 fps**
-at 3 MHz, up from 20.87 fps with full spans. This includes IRQs, beam waits
-and store counting. Across 64 sampled frames, actual stores exactly matched
-the number of changed VRAM bytes (281.6 per frame on average). The test also
-compares live scanlines against adjacent projections. This is not a
+refreshes, v6emul measured **1,132 renders / 71,884,788 CPU cycles = 47.24 fps**
+at 3 MHz, up from 30.67 fps with VRAM comparisons and 20.87 fps with full
+spans. This includes IRQs, beam waits and store counting. Across 64 sampled
+frames, stores exactly matched changed VRAM bytes (203.7 per frame on average).
+The test also checks both disks before and after driving and compares live
+scanlines against adjacent projections. This is not a
 like-for-like benchmark of the full game below.
 
 ## Drive

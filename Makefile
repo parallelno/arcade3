@@ -54,15 +54,16 @@ profile: all
 .PHONY: road road-test road-run
 road: build/road.fdd
 
-build/scanlines.asm: src2/bake.py src/race.py | build
+PATCHES := $(foreach n,0 1 2 3 4 5 6 7,build/PATCH$(n).BIN)
+build/scanlines.asm build/STORES.BIN $(PATCHES) &: src2/bake.py src/race.py $(ASM) | build
 	"$(PYTHON)" src2\bake.py
 
-build/road.rom: src2/main.asm build/scanlines.asm $(ASM)
-	"$(ASM)" src2\main.asm -l -o build\road.rom
+build/road.rom: src2/main.asm build/scanlines.asm build/STORES.BIN $(GEL)/os/v6_fdd.asm $(GEL)/os/v6_fdc.asm $(ASM)
+	"$(ASM)" src2\main.asm -I "$(GEL)" -l -o build\road.rom
 	"$(PYTHON)" -c "from pathlib import Path; assert Path('build/road.rom').stat().st_size <= 0x7d00, 'Road code overlaps stack'"
 
-build/road.fdd: build/road.rom $(FDD)
-	"$(FDD)" --boot build\road.rom -o build\road.fdd
+build/road.fdd: build/road.rom $(PATCHES) $(FDD)
+	"$(FDD)" --boot build\road.rom $(foreach file,$(PATCHES),-i $(subst /,\,$(file))) -o build\road.fdd
 
 road-test: road
 	"$(PYTHON)" src2\test.py

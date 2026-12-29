@@ -70,8 +70,8 @@ def check(sock, stream):
             for x, expected in enumerate(row):
                 addr = (x // 8) * 256 + 129 - z
                 mask = 128 >> (x % 8)
-                actual = (8 if vram[addr] & mask else 0) | (4 if vram[addr + 16384] & mask else 0)
-                assert actual == expected and not (vram[addr + 24576] & mask), (
+                actual = (8 if vram[addr] & mask else 0) | (4 if vram[addr + 24576] & mask else 0)
+                assert actual == expected and not (vram[addr + 16384] & mask), (
                     state(), x, z, actual, expected)
         return state()[0], vram
 
@@ -85,7 +85,18 @@ def check(sock, stream):
     key(0x70, False)
     key(0x71, False)
     request(6)
-    run(50)
+    for _ in range(200):
+        run(10)
+        if state()[0]:
+            break
+    else:
+        raise AssertionError(("boot timed out", state()))
+    def verify_banks():
+        for bank in range(8):
+            code = (BUILD / f"PATCH{bank}.BIN").read_bytes()
+            assert memory(0x1a000 + bank * 65536, len(code)) == code, bank
+
+    verify_banks()
     rows = list(road_rows())
     writes = []
     verify(parked=True)
@@ -141,6 +152,7 @@ def check(sock, stream):
     parked = verify(parked=True)
     run(10)
     assert parked == (state()[0], memory(0x8000, 32768))
+    verify_banks()
     screen().save(BUILD / "road.png")
     print("Road pixels, PIT guard and arrow controls passed.", state())
 

@@ -15,6 +15,10 @@ shown_writes: .word 0
 start:
             di
             lxi sp, 0x8000
+            xra a
+            out 0x10
+            out 0x11
+            call load_banks
             mvi a, 0xc3
             sta 0x38
             lxi h, irq
@@ -26,8 +30,8 @@ clear:
             inx h
             cmp h
             jnz clear
-            ; Plane 0 selects black outside the 64-row track.
-            lxi h, 0xe000
+            ; Leave $a000..$dfff for executable transition banks.
+            lxi h, 0xc000
 blank:
             mov a, l
             sui 66
@@ -37,7 +41,7 @@ blank:
 visible:
             inx h
             mov a, h
-            ora a
+            cpi 0xe0
             jnz blank
             call initial_road
             ei
@@ -47,7 +51,7 @@ sync:
             jz sync
             lxi h, 0
             jmp project
-idle:
+road_idle:
             ; Do not count a polling pass as a frame when motion has stopped.
             lhld travel
             dad h
@@ -59,7 +63,7 @@ idle:
             mov b, a
             lda offset
             cmp b
-            jz idle
+            jz road_idle
 frame:
             ; Limit the lateral change to four pixels between completed draws.
             lda steer
@@ -141,6 +145,8 @@ row:
             sta depth
             mov e, a
             mvi d, 0
+            ani 7
+            cz select_bank
             lxi h, paint
             dad d
             lda phase
@@ -149,7 +155,6 @@ row:
             cma
             inr a
             ani 8
-            mov b, a
             ; Cache the quantized center and paint bit, never the pixels.
             rrc
             rrc
@@ -160,28 +165,35 @@ row:
             ora c
             lxi h, previous
             dad d
-            cmp m
-            jz next
+            cmp m                   ; previous projection key, not VRAM
+            jz next_row
+            mov b, a
+            mov c, m
             mov m, a
-            ani 6
-            ora b
+            ; Each page contains eight poses x 16 old displacement/paint keys.
+            ani 254
+            mov l, a
+            mov a, c
+            sub l
+            adi 6
+            add a
+            mov c, a
+            mov a, b
+            rrc
+            rrc
+            rrc
+            ani 224
+            ora c
             mov b, a
             lxi h, beam
             dad d
             mov c, m
             call safe
             mov a, e
-            mov l, a
-            mvi h, 0
-            dad h
-            dad h
-            dad h
-            dad h
-            mov a, l
-            ora b
-            mov l, a
-            lxi b, directory
-            dad b
+            ani 7
+            ori 160
+            mov h, a
+            mov l, b
             mov c, m
             inx h
             mov b, m
@@ -199,7 +211,7 @@ row:
             lhld writes
             dad b
             shld writes
-next:
+next_row:
             lhld slope
             xchg
             lhld center
@@ -219,6 +231,8 @@ curvature:
             inr a
             cpi 64
             jnz row
+            xra a
+            out 0x11
             lhld offset
             shld shown_x
             lda phase
@@ -228,21 +242,31 @@ curvature:
             lhld renders
             inx h
             shld renders
-            jmp idle
+            jmp road_idle
 
 dispatch:
             push b
             lxi b, 0
             ret
 
-; Both visible planes have H bit 5 clear. Reject partial off-screen runs.
-clipped_store:
-            mov e, a
-            mov a, h
-            ani 32
-            rnz
-            mov m, e
-            inx b
+select_bank:
+            ; Eight rows per $a000..$dfff code page, four pages per disk.
+            mov a, e
+            rrc
+            rrc
+            rrc
+            cpi 4
+            jnc second_disk
+            ori 32
+            out 0x10
+            ret
+second_disk:
+            mov b, a
+            xra a
+            out 0x10
+            mov a, b
+            xri 36
+            out 0x11
             ret
 
 ; PIT 2 counts down in 128-tick units. Exclude 20 units before the
@@ -373,7 +397,7 @@ color:
 initialized:
             ret
 
-palette:    .byte 42,0,14,0,42,0,14,0,155,0,255,0,155,0,255,0
+palette:    .byte 42,14,0,0,42,14,0,0,155,255,0,0,155,255,0,0
 bends:      .byte 0,1,2,3,4,3,2,1,0,-1,-2,-3,-4,-3,-2,-1
 offset:     .byte 0
 bend:       .byte 0
@@ -384,6 +408,51 @@ center:     .word 0
 writes:     .word 0
 previous:
             .loop 64
-                .byte 0
+                .byte 128
             .endloop
+
+load_banks:
+            lxi h, load_0
+            mvi e, 0
+load_next:
+            push h
+            push d
+            call select_bank
+            call fdd_load
+            jc disk_error
+            pop d
+            pop h
+            lxi b, load_1 - load_0
+            dad b
+            mov a, e
+            adi 8
+            mov e, a
+            cpi 64
+            jnz load_next
+            xra a
+            out 0x11
+            ret
+disk_error:
+            mvi a, 0x88
+            out 0
+            mvi a, 7
+            out 12
+            jmp disk_error
+
+; During boot the loader destination is already mapped by select_bank.
+RAM_DISK_M_8F = 0xe0
+.macro CALL_RAM_DISK_FUNC_BANK(func)
+            call func
+.endmacro
+mem_copy:
+            mov a, m
+            stax d
+            inx h
+            inx d
+            dcx b
+            mov a, b
+            ora c
+            jnz mem_copy
+            ret
+.include "os/v6_fdd.asm"
 .include "build/scanlines.asm"
