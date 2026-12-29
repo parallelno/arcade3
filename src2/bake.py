@@ -1,4 +1,5 @@
 """Compile exact road changes into eight banks of executable 8080 code."""
+import math
 import struct
 import subprocess
 import sys
@@ -39,7 +40,7 @@ def transition(planes, pose, delta, old_mark, old_planes=None):
 
 
 def store_code(piece):
-    # D is the center column (10..21). L stays on the same scanline.
+    # Only the narrow distant rows can move outside center columns 10..21.
     column, *values = piece
     code = ["    mov a, d", f"    adi {96 + column}", "    mov h, a"]
     for i, value in enumerate(values):
@@ -148,20 +149,34 @@ def cars():
 DEPTHS = [*range(4, 20), 21, *range(24, 43, 2), 45, 48, 51, 54, 57]
 
 
-def car_code():
+def car_code(shift=0):
     # Byte-aligned traffic is drawn first. Masked player pixels go on top.
     sprites = list(cars())
     # Traffic emerges roof first: clip the bottom, not the top of the car.
     partial = [car.crop((0, 0, car.width, h)) for car in sprites[3:5] for h in range(1, car.height)]
-    frames = sprites[:7] + sprites[3:7] + partial + sprites[7:]
-    code = [".org 0x8000", "    .word " + ", ".join(f"car_{i}" for i in range(len(frames)))]
-    depths = DEPTHS
-    code.extend([".align 64", "    .byte " + ", ".join(map(str, depths)), ".align 256"])
-    for bend in range(-4, 5):
-        code.append("    .word " + ", ".join(str(0x8000 + bend * z * (65 - z) // 2)
-                                            for z in depths))
+    frames = sprites[:7] + sprites[3:7] + partial + sprites[7:] + sprites[7:]
+    code = [".org 0xe000" if shift else ".org 0x8000",
+            "    .word " + ", ".join(f"car_{i}" if not shift or i < 3 or i >= 25 else "0"
+                                     for i in range(len(frames)))]
     for index, sprite in enumerate(frames):
+        if shift and 3 <= index < 25:
+            continue
         code.append(f"car_{index}:")
+        if index >= 27:
+            # Steady steering moves 2 or 4 pixels. Overwrite the union of
+            # both footprints in one pass when no traffic is underneath.
+            start = shift
+            if index == 28 and shift < 4:
+                code.append("    dcr h")
+                start += 8
+            width = (start + 40 + (4 if index == 27 else 0) + 7) & ~7
+            padded = Image.new("L", (width, sprite.height))
+            padded.paste(sprite, (start, 0))
+            sprite = padded
+        elif shift:
+            padded = Image.new("L", (48, sprite.height))
+            padded.paste(sprite, (shift, 0))
+            sprite = padded
         for plane, bit in enumerate((2, 1)):
             if plane:
                 code.extend(["    mov a, h", f"    adi {33 - sprite.width // 8}", "    mov h, a"])
@@ -178,12 +193,14 @@ def car_code():
                     value = sum(128 >> j for j, p in enumerate(pixels) if p & bit)
                     if 7 <= index < 11:
                         code.append("    mov m, b")
-                    elif (index < 3 or index >= 25) and mask:
+                    elif (index < 3 or index in (25, 26)) and mask:
                         if mask != 255:
                             code.extend(["    mov a, m", f"    ani {mask}"])
                             if value:
                                 code.append(f"    ori {value}")
                             code.append("    mov m, a")
+                    elif value == 255:
+                        code.append("    mov m, c")
                     else:
                         code.append(f"    mvi m, {value}" if value else "    mov m, b")
                     if y:
@@ -211,15 +228,13 @@ def skyline():
 
 
 def profile(t):
-    # Expand the crest out from row 20 rather than remapping all 40 rows
-    # at once. Keep the same horizon and meet the fixed foreground at 40.
-    amplitude = min(t, 48 - t, 24) if t < 48 else -max(0, min(t - 48, 112 - t, 24))
-    sign = 1 if amplitude >= 0 else -1
+    # The ridge replaces distant samples with nearer ones. Past the
+    # summit, stretch the distant road into a valley before leveling off.
     depths = []
     for y in range(40):
-        distance = abs(20 - y) * 21 // 20
-        shift = max(0, (abs(amplitude) + 1 - distance) // 5)
-        depths.append(min(39, y + sign * shift))
+        crest = max(0, (48 - abs(t - 48) - 2 * y) // 4)
+        valley = max(0, (28 - abs(t - 100) - abs(20 - y) * 3 // 2) // 4)
+        depths.append(y + crest - valley)
     return depths
 
 
@@ -242,13 +257,24 @@ def profiles(early):
                 record[z] |= 192
             else:
                 record[z] = 21 + y + (128 if previous[y] != z else 0)
-        rise = min(5, t // 6) if t < 36 else max(-5, 5 - (t - 36) // 3)
-        if t >= 80:
-            rise = min(0, -5 + (t - 80) // 6)
-        hidden = max(0, min(14, t - 30, 66 - t))
+        # A moving vanishing point gives turns a heading as well as a bend.
+        # The linear term fades to zero at the fixed dashboard edge.
+        phase = 2 * t + 1 - early
+        sweep = min(phase % 128, 128 - phase % 128)
+        # Add one pixel of heading when curvature changes to offset the
+        # two-pixel movement it otherwise induces around the middle rows.
+        heading = min(60, sweep + (sweep + 2) // 5) * (1 if phase < 128 else -1)
+        bend = -round(heading / 6)
+        drop = round(11 * (1 - math.cos(math.pi * min(t, 96) / 48)))
         z = DEPTHS[(t + 17) % 32]
+        z -= round(drop * max(0, z - 20) / 37)
         y = next((i for i, depth in enumerate(depths) if depth >= z), z)
-        record[40:43] = bytes((rise & 255, 130 - hidden, 124 - y))
+        if z < depths[0]:
+            y = 2 * (z - depths[0])
+        assert y + 6 <= 64 - drop
+        curve = (128 + heading) * 256 + bend * z * (65 - z) // 2
+        struct.pack_into("<bBBBBbH", record, 40, -drop, 130, 124 - y,
+                         z, heading & 255, bend, curve)
         data.extend(record)
     return data
 
@@ -357,14 +383,20 @@ def bake():
     extras = [(bank, shift, morph_bank(sequences, shift, addresses))
               for (bank, shift), sequences in morphs.items()]
     extras.extend([(6, -1, profiles(True)), (7, -1, profiles(False))])
+    for shift in (2, 4, 6):
+        data = assemble(f"SHIFT{shift}", car_code(shift))
+        extras.append((4 + shift // 2, 1, data + bytes(len(data) % 2)))
     for i, (bank, shift, data) in enumerate(extras):
         if len(data) > 8192:
             raise ValueError((bank, shift, len(data)))
-        (OUT / f"HILL{i}.BIN").write_bytes(data)
+        name = f"HILL{i}" if i < 12 else f"SHIFT{2 * (i - 11)}"
+        (OUT / f"{name}.BIN").write_bytes(data)
         window = 64 if shift == -1 else 128
-        table.extend([f'hill_name_{i}: .text "HILL{i:<4}BIN"',
+        table.extend([f'hill_name_{i}: .text "{name:<8}BIN"',
                       f"hill_load_{i}: .word hill_name_{i}, {0x8000 if shift == -1 else 0xe000}, {len(data)}",
                       f"    .byte 0, {window + bank % 4}, {bank // 4}"])
+    positions = [108 - 2 * round(54 * offset / 40) for offset in range(-40, 41)]
+    table.append("player_positions: .byte " + ", ".join(map(str, positions)))
     (OUT / "scanlines.asm").write_text("\n".join(table) + "\n", encoding="ascii")
 
 

@@ -39,7 +39,7 @@ hill_step:  .byte 0
 next_scroll: .byte 0
 next_ceiling: .byte 130
 shown_player: .byte 255
-seam_scroll: .byte 5
+seam_scroll: .byte 22
 close_seam: .byte 0
 map_one:    .byte 0
 map_two:    .byte 0
@@ -124,7 +124,7 @@ blue_pixel:
             mvi m, 255
             inr l
             mov a, l
-            cpi 5
+            cpi 22
             jnz blue_pixel
             inr h
             jnz blue_column
@@ -133,6 +133,7 @@ sync:
             lda ticks
             ora a
             jz sync
+            call load_profile
             lxi h, 0
             lxi b, 0
             jmp project
@@ -175,13 +176,6 @@ positive:
 apply:
             add c
             sta offset
-            mov l, a
-            ral
-            sbb a
-            mov h, a
-            dad h
-            dad h
-            xchg
             ; Never skip an intermediate depth profile after a late pass.
             lhld shown_travel
             mov b, h
@@ -189,12 +183,18 @@ apply:
             lhld travel
             mov a, l
             sub c
+            mov d, a
             mov a, h
             sbb b
-            jz step_ready
+            jnz limit_step
+            mov a, d
+            ora a
+            jp step_ready
+limit_step:
             mov h, b
             mov l, c
-            inr h
+            lxi d, 128
+            dad d
 step_ready:
             shld shown_travel
             mov a, h
@@ -208,32 +208,21 @@ step_ready:
                 add a
             .endloop
             sta paint_phase
-            mov a, h
-            rrc
-            rrc
-            rrc
-            ani 15
-            lxi h, bends
-            add l
-            mov l, a
-            jnc bend_ready
-            inr h
-bend_ready:
-            mov a, m
-            mov b, a
-            lda bend
+            call load_profile
+            lda heading
             mov c, a
-            mov a, b
+            lda offset
+            call camera_pan
             sub c
-            jz same_bend
-            jm lower
-            inr c
-            jmp same_bend
-lower:
-            dcr c
-same_bend:
-            mov a, c
-            sta bend
+            sta lateral
+            mov l, a
+            ral
+            sbb a
+            mov h, a
+            dad h
+            dad h
+            xchg
+            lda bend
             mov l, a
             ral
             sbb a
@@ -264,7 +253,10 @@ project:
             push b
             push d
             call draw_cars
-            lxi h, 0x8000
+            lda heading
+            adi 128
+            mov h, a
+            mvi l, 0
             pop d
             pop b
             mvi a, 32
@@ -279,16 +271,12 @@ project:
             sta map_one
             out 0x10
             call 0xa800
-            push b
-            push d
-            push h
             xra a
             sta map_one
             out 0x10
-            call await_band
-            pop h
-            pop d
-            pop b
+            lda cars_pending
+            ora a
+            cnz paint_cars
             mvi a, 35
             sta map_one
             out 0x10
@@ -385,53 +373,24 @@ second_disk:
 ; Map only $8000..$9fff for the car routines. The road remains on display
 ; while ordinary writes reach the two now-unmapped overlay planes.
 draw_cars:
-            call load_profile
+            mvi a, 1
+            sta cars_pending
             lda direction
             sta next_player
             lda phase
             adi 68
             mov b, a
-            ani 124
-            rrc
-            mov e, a
-            ; The driver bank has one 64-byte curvature row per bend.
-            ; Add 4 * offset * depth using six binary digits of depth.
-            lda bend
-            adi 4
-            mov l, a
-            mvi h, 0
-            .loop 6
-                dad h
-            .endloop
-            mov a, l
-            ora e
-            mov l, a
-            mov a, h
-            adi 129
-            mov h, a
-            mov c, m
-            inr l
-            mov d, m
-            mov a, e
-            rrc
-            adi 64
-            mov l, a
-            mvi h, 0x80
-            mov a, m
-            sta traffic_depth
+            ; The profile supplies the curved center at this car's depth.
             push b
-            mov b, d
-            add a
-            add a
-            push psw
-            lda offset
+            lda lateral
             mov e, a
             ral
             sbb a
             mov d, a
-            pop psw
+            lda traffic_depth
+            add a
+            add a
             lxi h, 0
-            push b
             mvi b, 6
 multiply_depth:
             dad h
@@ -441,10 +400,11 @@ multiply_depth:
 skip_offset:
             dcr b
             jnz multiply_depth
-            pop b
             dad h
             dad h
-            dad b
+            xchg
+            lhld traffic_curve
+            dad d
             pop b
             mov a, h
             ani 254
@@ -499,6 +459,11 @@ sized:
             xra a
             sta map_two
             out 0x11
+            lda next_scroll
+            mov b, a
+            lda scroll
+            cmp b
+            jz early_cars
 await_horizon:
             mvi a, 0x80
             out 8
@@ -506,7 +471,7 @@ await_horizon:
             ral
             in 9
             ral
-            cpi 110
+            cpi 155
             jnc await_horizon
             ret
 await_band:
@@ -518,12 +483,16 @@ await_band:
             ral
             in 9
             ral
-            cpi 52
+            ; Reserve time for port 3 to be committed before the IRQ.
+            cpi 4
+            jc check_scroll
+            cpi 56
             jc commit_cars
             ; A long preceding pass can put us in the next upper border.
             ; Use that window only if we need no new port-3 latch.
-            cpi 185
+            cpi 164
             jc band_busy
+check_scroll:
             lda next_scroll
             mov c, a
             lda scroll
@@ -541,6 +510,11 @@ commit_cars:
             lhld next_traffic
             xchg
             lhld traffic
+            lda shown_x
+            mov c, a
+            lda offset
+            cmp c
+            jnz repaint
             lda next_scroll
             mov c, a
             lda scroll
@@ -577,12 +551,15 @@ moved_car:
             sta redraw_player
             jmp protected
 intersects:
+            lda player_column
+            sui 3
+            mov b, a
             mov a, h
-            sui 171
-            cpi 8
+            sub b
+            cpi 9
             jnc separate
             mov a, l
-            cpi 100
+            cpi 116
             ret
 separate:
             ora a
@@ -591,6 +568,8 @@ repaint:
             mvi a, 1
             sta redraw_player
 protected:
+            xra a
+            sta keep_traffic
             lda scroll
             mov b, a
             mvi a, 72
@@ -604,30 +583,31 @@ protected:
             mov a, h
             ora a
             jz new_car
+            call stationary_traffic
+            jc new_car
             lda traffic_pose
             adi 4
             call sprite
 new_car:
+            call dashboard_edge
             lda next_ceiling
             sta ceiling
-            lda scroll
-            mov b, a
-            mvi a, 72
-            sub b
-            mov b, a
-            lda clear_col + 1
-            cmp b
-            jnz erase_player
             lda next_player
+            sta draw_pose
             mov c, a
             lda player
             cmp c
-            jz draw_traffic
+            jz same_pose
 erase_player:
-            lxi h, 0xae48
+            lda player_column
+            cpi 187
+            jc clear_start
+            dcr a
+clear_start:
+            mov h, a
             mvi c, 2
 clear_plane:
-            mvi b, 5
+            mvi b, 6
 clear_col:
             mvi l, 72
             xra a
@@ -638,7 +618,9 @@ clear_col:
             inr h
             dcr b
             jnz clear_col
-            mvi h, 0xce
+            mov a, h
+            adi 26
+            mov h, a
             dcr c
             jnz clear_plane
 draw_traffic:
@@ -646,19 +628,15 @@ draw_traffic:
             shld traffic
             lda next_pose
             sta traffic_pose
-            call draw_visible
+            mov b, a
+            lda keep_traffic
+            ora a
+            mov a, b
+            cz draw_visible
             lda redraw_player
             ora a
             jz cars_done
-            lda scroll
-            mov b, a
-            mvi a, 72
-            sub b
-            mov l, a
-            mvi h, 0xae
-            lda next_player
-            sta player
-            call sprite
+            call draw_player
 cars_done:
             xra a
             sta map_two
@@ -689,9 +667,10 @@ medium:
 full_traffic:
             lda traffic_pose
 sprite:
+            mvi b, 128
+sprite_table:
             add a
             mov c, a
-            mvi b, 128
             ldax b
             mov e, a
             inr c
@@ -702,6 +681,7 @@ sprite:
             lda ceiling
             mov e, a
             mvi b, 0
+            mvi c, 255
             ret
 
 ; The first eight pixels still use the previous scroll at the latch.
@@ -727,7 +707,7 @@ seal_bottom:
             xra a
             sta close_seam
             lda scroll
-            adi 5
+            adi 22
             mov c, a
             lda seam_scroll
             cmp c
@@ -738,7 +718,7 @@ seal_bottom:
             jmp seam_start
 scroll_seam:
             lda scroll
-            adi 5
+            adi 22
             mov c, a
             lda seam_scroll
             cmp c
@@ -764,7 +744,7 @@ expose_sky:
             ret
 seam_start:
             sta seam_scroll
-            mvi a, 5
+            mvi a, 22
             sub d
             mov l, a
 seam_row:
@@ -906,7 +886,9 @@ initialized:
             ret
 
 palette:    .byte 42,217,255,255,15,15,0,0,155,255,255,255,15,15,0,0
-bends:      .byte 0,1,2,3,4,3,2,1,0,-1,-2,-3,-4,-3,-2,-1
+heading:    .byte 0
+lateral:    .byte 0
+traffic_curve: .word 0
 offset:     .byte 0
 bend:       .byte 0
 next_traffic: .word 0
@@ -993,7 +975,7 @@ sharp_turn:
 
 load_hills:
             lxi h, hill_load_0
-            mvi b, 12
+            mvi b, 15
 hill_file:
             xra a
             out 0x11
@@ -1028,6 +1010,194 @@ hill_read:
             out 0x11
             ret
 
+draw_pose:  .byte 0
+keep_traffic: .byte 0
+; Preserve an unchanged car outside both player footprints, including
+; the extra column cleared during a lateral step.
+stationary_traffic:
+            xchg
+            lhld next_traffic
+            xchg
+            mov a, h
+            xra d
+            rnz
+            mov a, l
+            xra e
+            rnz
+            lda traffic_pose
+            mov b, a
+            lda next_pose
+            xra b
+            rnz
+            mov a, l
+            cpi 116
+            jnc keep_car
+            lda player_column
+            sui 4
+            mov b, a
+            mov a, h
+            sub b
+            cpi 11
+            cmc
+            rnc
+keep_car:
+            mvi a, 1
+            sta keep_traffic
+            stc
+            ret
+
+same_pose:
+            lda shown_x
+            mov b, a
+            lda offset
+            sub b
+            jz check_vertical
+            cpi 1
+            jz slide_left
+            mov a, c
+            cpi 26
+            jnz erase_player
+            mov a, b
+            cpi 40
+            jz erase_player
+            jmp slide_clear
+slide_left:
+            mov a, c
+            cpi 25
+            jnz erase_player
+            mov a, b
+            cpi 216
+            jz erase_player
+slide_clear:
+            ; The opaque path covers up to one extra column on each side.
+            lhld next_traffic
+            lda player_column
+            sui 4
+            mov b, a
+            mov a, h
+            sub b
+            cpi 11
+            jnc slide
+            mov a, l
+            cpi 116
+            jc erase_player
+slide:
+            mov a, c
+            adi 2
+            sta draw_pose
+            call vertical_delta
+            jz draw_traffic
+            ; A scroll step exposes just one row beyond the opaque pose.
+            mov a, l
+            jc clear_strip
+            adi 21
+clear_strip:
+            mov l, a
+            lda player_column
+            mov h, a
+            xra a
+            .loop 5
+                mov m, a
+                inr h
+            .endloop
+            mov m, a
+            mov a, h
+            adi 27
+            mov h, a
+            xra a
+            .loop 5
+                mov m, a
+                inr h
+            .endloop
+            mov m, a
+            jmp draw_traffic
+check_vertical:
+            call vertical_delta
+            jnz erase_player
+            jmp draw_traffic
+vertical_delta:
+            lda clear_col + 1
+            mov l, a
+            lda scroll
+            add l
+            cpi 72
+            ret
+
+; With no scroll change, the upper border is a second safe car slot.
+cars_pending: .byte 0
+early_cars:
+            mvi a, 0x80
+            out 8
+            in 9
+            ral
+            in 9
+            ral
+            cpi 164
+            jc await_horizon
+            jmp paint_cars
+paint_cars:
+            xra a
+            sta cars_pending
+            push b
+            push d
+            push h
+            call await_band
+            pop h
+            pop d
+            pop b
+            ret
+
+; The player leads the camera through the middle of the road.
+camera_pan:
+            ora a
+            jm halve_pan
+            inr a
+halve_pan:
+            mov b, a
+            add a
+            mov a, b
+            rar
+            ret
+
+player_column: .byte 173
+draw_player:
+            lda offset
+            adi 40
+            mov e, a
+            mvi d, 0
+            lxi h, player_positions
+            dad d
+            mov c, m
+            mov a, c
+            rrc
+            rrc
+            rrc
+            ani 31
+            ori 160
+            sta player_column
+            mov h, a
+            lda scroll
+            mov b, a
+            mvi a, 72
+            sub b
+            mov l, a
+            ; Aligned poses live with traffic. The other three phases
+            ; execute in the second disk's spare $E000 windows.
+            mvi b, 128
+            mov a, c
+            ani 6
+            jz player_ready
+            rrc
+            ori 128
+            sta map_two
+            out 0x11
+            mvi b, 224
+player_ready:
+            lda next_player
+            sta player
+            lda draw_pose
+            jmp sprite_table
+
 load_profile:
             lda phase
             ani 2
@@ -1059,10 +1229,47 @@ load_profile:
             inx h
             mov a, m
             sta traffic_y
-            mvi a, 65
+            inx h
+            mov a, m
+            sta traffic_depth
+            inx h
+            mov a, m
+            sta heading
+            inx h
+            mov a, m
+            sta bend
+            inx h
+            mov e, m
+            inx h
+            mov d, m
+            xchg
+            shld traffic_curve
+            xra a
             sta map_two
             out 0x11
             ret
+
+; Keep physical rows 190..255 black. Change only the overlay rows
+; crossing the boundary, after erasing the old traffic footprint.
+dashboard_edge:
+            lda clear_col + 1
+            sui 6
+            mov d, a
+            lda scroll
+            mov b, a
+            mvi a, 66
+            sub b
+            cmp d
+            rz
+            mov l, a
+            mov c, a
+            mvi b, 255
+            jnc seam_row
+            mov l, d
+            mov c, d
+            mov d, a
+            mvi b, 0
+            jmp seam_row
 
 ; A = new key, B = depth with bit 7 selecting the shallower transition.
 ; Keep the current $A000 code bank mapped. Stack the store addresses

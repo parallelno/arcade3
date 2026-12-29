@@ -32,10 +32,12 @@ and managed Python. No sibling checkout or video is needed to build.
 
 Hold **Up** to accelerate, release to coast, **Down** to brake, and
 **Left / Right** to steer the red car while moving. Hold a direction for
-nine ticks to enter the sharper pose. Reversing resets the turn animation.
-One white traffic car
+nine ticks to enter the sharper pose. The 40-pixel car moves in 2- or
+4-pixel steps from x=0 to x=216, reaching the grass on either side.
+Releasing steering straightens the car without recentering it.
+Reversing resets the turn animation. One white traffic car
 approaches in four sizes and returns in the opposite lane after each pass.
-The 256 x 64 road sits below a 256 x 36 skyline. This experiment has
+The road shows 42..64 rows below a 256 x 36 skyline. This experiment has
 no collisions, dashboard, sound or backbuffer.
 Boot the floppy, not the ROM: it loads executable code onto two RAM disks.
 
@@ -63,29 +65,39 @@ offsets, keeping center, slope and slope increment in HL, DE and BC.
 Each bank uses a 256-byte bias table and inline row dispatch to select
 the transition from the previous and current center/paint keys.
 
-Before the road pass, `DRIVERS.BIN` maps at `$8000` on page 1 of the
-second RAM disk. Its depth and bend
-tables let the CPU project traffic without walking the intervening rows.
+The profile includes the traffic depth, vertical position and curved
+center before steering. `DRIVERS.BIN` maps at `$8000` on page 1 of the
+second RAM disk for the overlay pass. `SHIFT2.BIN`, `SHIFT4.BIN` and
+`SHIFT6.BIN` hold pre-shifted player poses at `$E000` on pages 1..3 of
+that disk. During sharp turns clear of traffic, one opaque pass replaces
+both footprints, clearing one extra row if the scroll changes.
 While the beam is scanning, the CPU prepares the next steering, hill and
-traffic state. PIT 2 schedules the first 24 depths near the horizon, then
-protects both cars together below the lowest car row (under 52 units of
-128 ticks). Late passes can also draw the cars in the upper border when
-the scroll register needs no change. The cars go into
+traffic state. PIT 2 schedules both cars after the first 24 depths,
+below the lowest car row (under 56 units of 128 ticks). When the scroll
+register needs no change, cars can instead be drawn ahead of the beam
+before the first road bank. The cars go into
 `$A000` and `$C000`. The two overlay bits select transparent, white, red or
 black independently of the underlying road. The player is masked over
 traffic. Unchanged cars need no redraw. The remaining depths follow, with
 the final eight scheduled after the next interrupt. There are no per-line
 beam checks, so the road can still show a partially updated line.
 
-The hill repeats every 128 distance units. Port 3 scrolls the whole strip
-by up to five rows either way; the player moves oppositely in VRAM to stay
-at screen rows 162..183. The distant 40 rows skip or repeat projected
-depths by up to five samples, changing width, curvature and paint spacing
-together. Traffic uses the inverse mapping and emerges roof first at the
-crest. The nearest 24 rows retain the original flat projection.
+The hill repeats every 128 distance units. Port 3 moves the horizon
+between screen rows 126 and 148. The player stays at rows 162..183.
+The overlay clips the road at row 189 by changing only newly covered or
+uncovered rows. Screen rows 190..255 stay black for a future dashboard;
+the hardware still scrolls all four planes. The distant 40 rows skip or repeat projected
+depths, changing width, curvature and paint spacing together. At the summit
+the first visible depth advances from 0 to 12, tripling the road width at
+the horizon. The valley shifts depths back by up to seven samples.
+Traffic uses the inverse mapping and emerges roof first at the
+crest. The nearest 24 rows retain their original depth indices.
 
-`HILL10.BIN` and `HILL11.BIN` hold early and late half-step profiles so
-depth changes don't coincide with bend changes at normal speed.
+`HILL10.BIN` and `HILL11.BIN` hold early and late half-step profiles.
+The vanishing point sweeps from x=68 to x=188. Its influence fades
+toward the foreground, where steering controls the road position.
+Curvature ranges from -10 to +10. The heading step compensates for
+changes of curvature to smooth lateral motion at mid-distance.
 `HILL0.BIN` through `HILL9.BIN` contain adjacent-depth transitions in
 the `$8000` and `$E000` windows of the first five road pages. When a
 row changes depth, the renderer stacks addresses of baked store routines,
@@ -100,11 +112,11 @@ lacked a completion (previously 193); neither run had identical consecutive
 scanouts. A completion is not a buffer swap: the old renderer could draw
 parts of a new image before finishing it.
 
-Random PC sampling (600..1,400 cycles apart) estimated 32.8% waiting for
+Random PC sampling (600..1,400 cycles apart) estimated 24.6% waiting for
 raster alignment and 0.2% idle. This is not guaranteed per-frame capacity.
-The longest sampled write pass took 25.5 ms and the largest gap between
-completions was 33.0 ms. `road-test` saves hill and five-pose steering
-montages to `build\hills.png` and `build\turns.png` and checks road and overlay pixels,
+The longest sampled road pass took 26.9 ms and the largest gap between
+completions was 31.2 ms. `road-test` saves `build\hills.png`,
+`build\offroad.png` and `build\turns.png` and checks road and overlay pixels,
 live car scanout and both RAM disks. It then runs a separate instrumented
 build under `build\audit` to compare road stores with actual changed bytes.
 The release build omits store counting.
