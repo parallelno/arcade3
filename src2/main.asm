@@ -92,6 +92,29 @@ hud_time:   .word 65535
 hud_player: .byte 0
 hud_first:  .byte 0
 hud_second: .byte 0
+damage:     .byte 0
+impact:     .byte 0
+impact_tick: .byte 0
+offroad:    .byte 0
+velocity:   .byte 0
+fraction:   .byte 0
+odometer:   .word 0
+pass_index: .byte 0
+hazard:     .byte 0
+smoke:      .byte 0
+spin:       .byte 0
+shown_smoke: .byte 0
+shown_spin: .byte 0
+shown_index: .byte 0
+shown_hazard: .byte 0
+shown_damage: .byte 0
+hero_x:     .byte 0
+old_dust_x: .byte 0
+consumed:   .byte 255
+hit_column: .byte 0
+front:      .byte 0
+hit_prop:   .byte 0
+last_kind:  .byte 0
             .align 256
             .loop 21
                 .byte 0
@@ -110,12 +133,24 @@ start:
             xra a
             out 0x10
             out 0x11
+            ; Save the code overlaid on the boot-only directory/sector RAM.
+            lxi h, game
+            lxi d, 0x9000
+            lxi b, game_end - game
+            call mem_copy
             call load_banks
+            lxi h, panel_file
+            call fdd_load
+            jc disk_error
+            lxi h, 0x9000
+            lxi d, game
+            lxi b, game_end - game
+            call mem_copy
             mvi a, 0xc3
             sta 0x38
             lxi h, irq
             shld 0x39
-            lxi h, 0x8000
+            lxi h, 0x9000
             xra a
 clear:
             mov m, a
@@ -168,30 +203,7 @@ sync:
             lxi b, 0
             jmp project
 road_idle:
-            lda speed
-            ora a
-            jnz check_motion
-            lda hud_speed
-            ora a
-            cnz instruments
-check_motion:
-            ; Do not count a polling pass as a frame when motion has stopped.
-            lhld travel
-            dad h
-            dad h
-            lda phase
-            cmp h
-            jnz frame
-            lda steer
-            mov b, a
-            lda offset
-            cmp b
-            jnz frame
-            lda direction
-            mov b, a
-            lda player
-            cmp b
-            jz road_idle
+            ; Passing traffic and collision effects keep running at rest.
 frame:
             lda ticks
             sta pass_tick
@@ -246,7 +258,9 @@ step_ready:
             .endloop
             sta paint_phase
             call load_profile
-            call move_horizon
+            xra a
+            sta early_pass
+            sta late_town
             call update_lanes
             lda heading
             mov c, a
@@ -286,16 +300,19 @@ project:
             sta writes + 1
 .endif
             xchg
-            ; Start the unguarded distant road before the car band.
-            push b
-            push d
-            call draw_cars
             lda heading
             adi 128
             mov h, a
             mvi l, 0
-            pop d
-            pop b
+            lda next_ceiling
+            push h
+            lxi h, town_bottom
+            cmp m
+            pop h
+            cnz move_horizon
+            lda late_town
+            ora a
+            cnz town_slot
             mvi a, 32
             sta map_one
             out 0x10
@@ -308,9 +325,7 @@ project:
             sta map_one
             out 0x10
             call 0xa900
-            lda cars_pending
-            ora a
-            cnz check_slot
+            call slot24
             mvi a, 35
             sta map_one
             out 0x10
@@ -318,23 +333,16 @@ project:
             xra a
             sta map_one
             out 0x10
-            lda cars_pending
-            ora a
-            cnz check_slot
             mvi a, 32
             sta map_two
             out 0x11
             call 0xa900
-            lda cars_pending
-            ora a
-            cnz check_slot
+            call slot40
             mvi a, 33
             sta map_two
             out 0x11
             call 0xa900
-            lda cars_pending
-            ora a
-            cnz check_slot
+            call slot48
             lda sky_dirty
             ora a
             jz town_done
@@ -353,15 +361,15 @@ town_done:
             sta map_two
             out 0x11
             call 0xa900
-            lda cars_pending
-            ora a
-            cnz paint_cars
             push b
             push d
             push h
             xra a
             sta map_two
             out 0x11
+            lda early_pass
+            ora a
+            cz draw_cars
             call instruments
             pop h
             pop d
@@ -440,42 +448,14 @@ second_disk:
 ; Map only $8000..$9fff for the car routines. The road remains on display
 ; while ordinary writes reach the two now-unmapped overlay planes.
 draw_cars:
-            mvi a, 1
-            sta cars_pending
             lda direction
             sta next_player
-            mvi a, 64
-            sta map_two
-            out 0x11
-            lda phase
-            ani 4
-            rrc
-            rrc
-            mov l, a
-            lda hill_step
-            add a
-            ora l
-            mov l, a
-            lda camera
-            adi 138
-            mov h, a
-            mov b, m
-            xra a
-            sta map_two
-            out 0x11
             call traffic_positions
-            lda traffic_y
-            mov l, a
-            shld next_traffic
-            mov a, b
-            call far_position
-            lda far_y
-            mov l, a
-            shld next_far
             call collision
-            jmp early_cars
+            call await_band
+            call dust_trail
+            jmp decorate
 await_horizon:
-            ret
 await_band:
             ; Projection is ready. Start VRAM writes behind the lowest
             ; car row, even on frames with no changes to the overlay.
@@ -504,6 +484,8 @@ commit_cars:
             sta map_two
             out 0x11
             call check_far
+            jc repaint
+            call effects_changed
             jc repaint
             lhld next_traffic
             xchg
@@ -590,6 +572,12 @@ new_car:
             lda next_player
             sta draw_pose
             mov c, a
+            lda shown_spin
+            ora a
+            jnz erase_player
+            lda spin
+            ora a
+            jnz erase_player
             lda player
             cmp c
             jz same_pose
@@ -627,6 +615,9 @@ draw_traffic:
             lda redraw_player
             ora a
             jz cars_done
+            lda spin
+            ora a
+            jnz draw_spin
             call draw_player
 cars_done:
             xra a
@@ -634,6 +625,9 @@ cars_done:
             out 0x11
             ret
 draw_visible:
+            mov a, h
+            ora a
+            rz
             mov a, d
             ani 31
             cpi 5
@@ -700,6 +694,8 @@ init:
             lda ticks
             inr a
             sta ticks
+            call drive_clock
+            jc done
             lda speed
             mov c, a
             mov a, b
@@ -709,7 +705,7 @@ init:
             ani 32
             jz coast
             mov a, c
-            cpi 112
+            call speed_limit
             jnc advance
             inr c
             jmp advance
@@ -739,31 +735,12 @@ advance:
             cz new_lap
 moved:
             shld travel
-            mov a, b
-            ani 80
-            cpi 16
-            jz left
-            cpi 64
-            jnz straight
-            mvi a, 2
-            call turning
-            lda steer
-            cpi 216
-            jz done
-            dcr a
-            jmp store
-left:
-            mvi a, 1
-            call turning
-            lda steer
-            cpi 40
-            jz done
-            inr a
-store:
-            sta steer
+            call steering
             jmp done
 straight:
             xra a
+            sta velocity
+            sta fraction
             sta direction
             sta turn_side
 done:
@@ -811,14 +788,10 @@ next_far:   .word 0
 far_car:    .word 0
 redraw_far: .byte 0
 heading:    .byte 0
-traffic_y:  .byte 0
 next_pose:  .byte 0
 near_kind:  .byte 0
-far_y:      .byte 0
 next_far_pose: .byte 0
 far_kind:   .byte 0
-near_base:  .byte 0
-far_base:   .byte 0
 next_player: .byte 0
 redraw_player: .byte 0
 writes:     .word 0
@@ -827,9 +800,6 @@ panel_name: .text "PANEL   BIN"
 panel_file: .word panel_name, 0x8000, 4096
             .byte 0
 load_panel:
-            lxi h, panel_file
-            call fdd_load
-            jc disk_error
             lxi h, 0x8000
             mvi d, 160
 panel_column:
@@ -967,6 +937,19 @@ mem_copy:
             jnz mem_copy
             ret
 .include "os/v6_fdd.asm"
+loader_end:
+.if loader_end - 5120 > 0x0c00
+    .error "game overlaps live loader code"
+.endif
+.org 0x0c00
+game:
+.include "game.asm"
+.include "game_data.asm"
+game_end:
+.if game_end > loader_end
+    .error "game exceeds the floppy scratch area"
+.endif
+.org loader_end
 .include "scanlines.asm"
 
 turning:
@@ -1033,36 +1016,6 @@ hill_read:
 draw_pose:  .byte 0
 keep_traffic: .byte 0
 player_top: .byte 95
-; Each table nibble is a displacement in two-pixel units. The low
-; two position bits select a shifted pose in the vehicle directory.
-traffic_positions:
-            mov a, b
-            ani 15
-            mov c, a
-            lda near_base
-            add c
-            call traffic_column
-            mov c, a
-            lda next_pose
-            ani 31
-            ora c
-            sta next_pose
-            ret
-far_position:
-            .loop 4
-                rrc
-            .endloop
-            ani 15
-            mov c, a
-            lda far_base
-            add c
-            call traffic_column
-            mov c, a
-            lda next_far_pose
-            ani 31
-            ora c
-            sta next_far_pose
-            ret
 traffic_column:
             rrc
             rrc
@@ -1086,11 +1039,13 @@ map_vehicle:
             mov c, a
             mov b, e
             mov a, e
-            cpi 149
+            cpi 144
+            jc map_blast
+            cpi 151
             jz map_blast
             cpi 224
             jz map_coupe
-            cpi 143
+            cpi 144
             mvi a, 67
             jz vehicle_page
             mov a, e
@@ -1181,6 +1136,9 @@ draw_far:
 ; Preserve an unchanged car outside both player footprints, including
 ; the extra column cleared during a lateral step.
 stationary_traffic:
+            lda redraw_far
+            ora a
+            rnz
             xchg
             lhld next_traffic
             xchg
@@ -1264,39 +1222,10 @@ sharp_slide:
             sta draw_pose
             jmp draw_traffic
 
-; The upper border is a second safe car slot.
-cars_pending: .byte 0
-check_slot:
-            mvi a, 0x80
-            out 8
-            in 9
-            ral
-            in 9
-            ral
-            cpi 59
-            rnc
-            xra a
-            sta map_one
-            out 0x10
-            jmp paint_cars
-early_cars:
-            mvi a, 0x80
-            out 8
-            in 9
-            ral
-            in 9
-            ral
-            cpi 180
-            jc await_horizon
-            cpi 201
-            jnc paint_cars
-            call scene_pending
-            jnz await_horizon
-            jmp paint_cars
 scene_pending:
             lda phase
             ani 7
-            cpi 3
+            cpi 6
             jnc compare_scene
             xra a
             ret
@@ -1314,18 +1243,6 @@ compare_props:
             mov b, a
             lda hill_step
             cmp b
-            ret
-paint_cars:
-            xra a
-            sta cars_pending
-            push b
-            push d
-            push h
-            call await_band
-            call decorate
-            pop h
-            pop d
-            pop b
             ret
 
 ; The player leads the camera through the middle of the road.
@@ -1439,82 +1356,13 @@ profile_done:
             sta sky_dirty
             ret
 
-; A hit during the closest approach replaces the traffic car until
-; the next pass. Reuse the four shift combinations for blast poses.
-collision:
-            lda hill_step
-            ani 15
-            sui 11
-            cpi 4
-            jnc no_hit
-            mov b, a
-            lda blast
-            ora a
-            jnz exploding
-            mov a, b
-            ora a
-            rnz
-            lda offset
-            adi 40
-            mov e, a
-            mvi d, 0
-            lxi h, player_positions
-            dad d
-            mov a, m
-            adi 20
-            mov c, a
-            lda next_traffic + 1
-            .loop 3
-                add a
-            .endloop
-            adi 16 + 24
-            sub c
-            cpi 49
-            rnc
-exploding:
-            ; Lift the plume above the player's roof. The pickup's narrow
-            ; lane gap needs one more column clear of the distant car.
-            lhld next_traffic
-            mov a, l
-            adi 16
-            mov l, a
-            lda next_ceiling
-            sui 22
-            cmp l
-            jnc plume_visible
-            mov l, a
-plume_visible:
-            lda hill_step
-            ani 48
-            cpi 16
-            jnz plume_ready
-            inr h
-plume_ready:
-            shld next_traffic
-            mov a, b
-            inr a
-            sta blast
-            mov a, b
-            rrc
-            rrc
-            rrc
-            ori 134
-            sta next_pose
-            mvi a, 149
-            sta near_kind
-            ret
-no_hit:
-            xra a
-            sta blast
-            ret
-
 decorate:
             lda scene_step
             cpi 255
             jz scene_due
             lda phase
             ani 7
-            cpi 3
+            cpi 6
             rc
 scene_due:
             lda hill_step
@@ -1823,11 +1671,15 @@ sky_done:
 ; Convert just the crossing scanline between sky and grass. The remaining
 ; rows retain their physical keys, including the fixed foreground.
 move_horizon:
-            lda next_ceiling
-            mov l, a
-            lda town_bottom
-            cmp l
-            rz
+            push h
+            push b
+            push d
+            call shift_horizon
+            pop d
+            pop b
+            pop h
+            ret
+shift_horizon:
             ; Change the crossing row and the roofline together. Start
             ; before the roof scans or after the lowest possible horizon.
 horizon_window:
@@ -1837,11 +1689,12 @@ horizon_window:
             ral
             in 9
             ral
-            cpi 86
-            jc horizon_ready
             ; A lower horizon leaves more time before the roofs scan.
-            sub l
-            jc horizon_window
+            push h
+            lxi h, next_ceiling
+            sub m
+            pop h
+            jc prepare_town
 .if AUDIT
             ; Counted first-row stores need extra time before scanout.
             cpi 69
@@ -1849,8 +1702,28 @@ horizon_window:
 .if AUDIT == 0
             cpi 55
 .endif
-            jc horizon_window
+            jc prepare_town
+            jmp horizon_ready
+prepare_town:
+            call predict0
+            call instruments
+            mvi a, 1
+            sta late_town
+            lda next_ceiling
+            sui 26
+            mov b, a
+wait_town:
+            mvi a, 0x80
+            out 8
+            in 9
+            ral
+            in 9
+            ral
+            cmp b
+            jnc wait_town
 horizon_ready:
+            lda next_ceiling
+            mov l, a
             lda town_bottom
             cmp l
             mov b, a
@@ -1938,7 +1811,7 @@ show_map:
             sta hud_second
             mvi b, 160
             call mark_car
-            lda shown_travel + 1
+            lda travel + 1
             sta hud_player
             mvi b, 192
             jmp mark_car
@@ -2068,46 +1941,6 @@ digit:
                 inx h
             .endloop
             pop d
-            ret
-
-; Four more physical rows cross the junction each distance step.
-update_lanes:
-            lda phase
-            ani 4
-            rz
-            lda shown_section
-            mov b, a
-            lda hill_step
-            cmp b
-            rz
-            sta shown_section
-            sui 16
-            xri 64
-            mov b, a
-            ani 31
-            cpi 16
-            rnc
-            add a
-            add a
-            adi 21
-            mov l, a
-            mvi h, 2
-            mov a, b
-            ani 96
-            cpi 96
-            jnz lane_count
-            mvi a, 32
-lane_count:
-            mov b, a
-            add a
-            add b
-            .loop 4
-                mov m, a
-                dcr h
-                mvi m, 0
-                inr h
-                inr l
-            .endloop
             ret
 
 ; A = new key, B = layout directory offset, C = source depth.
