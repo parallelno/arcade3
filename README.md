@@ -21,21 +21,25 @@ machine. It installs the pinned Arcade1/Arcade2 toolchain under `tools\local`
 and `.venv`: GNU Make, v6clang, v6asm/v6fdd, v6gel, Salvador, the emulators
 and managed Python. No sibling checkout or video is needed to build.
 
-## Fixed-dashboard and software-hill experiment (`src2`)
+## Expanded three-lap race (`src2`, eight RAM disks)
 
 ```powershell
 .\make.cmd road       # build\road.fdd, road.rom and road.lst
 .\make.cmd road-run   # launch the separate floppy in Devector
-.\make.cmd road-test  # verify VRAM writes and benchmark in v6emul
+.\make.cmd road-test  # drive a race and audit VRAM writes in v6emul
 .\make.cmd road-profile  # sample CPU usage and frame pacing in v6emul
 ```
 
+Boot `build\road.fdd` in drive A with eight 256 KiB RAM disks enabled.
+Press **Up** to start the three-second countdown. An eight-frame flag
+marshal waves the field away. Beat both numbered rivals over three laps.
 Hold **Up** to accelerate, release to coast, **Down** to brake, and
 **Left / Right** to steer the red car while moving. Hold a direction for
 nine ticks to enter the sharper pose. The 40-pixel car moves in 2- or
 4-pixel steps from x=0 to x=216, reaching the grass on either side.
 Steering builds and sheds lateral velocity over eight ticks. Low speed
-and bends reduce the lateral response. Releasing steering straightens
+and bends reduce the lateral response. At 128 km/h or more, bends push
+the car outward, with twice the force from 176 km/h. Releasing steering straightens
 the car without recentering it. A rear tire beyond the asphalt slows
 the car toward a 96 km/h limit (224 km/h on asphalt). Tire dust appears
 at launch, on grass and during a spin.
@@ -48,38 +52,44 @@ center divider. The third lane opens on the right, the fourth on the
 left, and narrowing reverses that order. The merge front follows a
 divider edge using the same `PAINT` distance at each projected depth.
 
-Traffic advances at 46 travel units per interrupt (92 km/h), even when
-the player is parked. Relative distance controls which car passes whom.
-Two staggered slots cycle through a coupe, pickup, sedan and rider on a
-motorcycle. The second slot doubles as a roadwork obstacle during its
-approach. Vehicle positions follow the projected center and lane pitch
-at the tire-contact row. Traffic uses `ref\Retro Vehicle Sprite Sheet.png`
+The rivals drive at 168 and 192 km/h. Two streams of ordinary traffic
+drive at 88 and 124 km/h even when the player is parked. Each vehicle
+slot prioritizes its rival when visible, otherwise showing a coupe,
+pickup, sedan or motorcycle with rider. The faster stream can signal
+and move left to pass. A separate roadwork slot allows two vehicles
+and a cone or oil barrel to appear together. All use the inverse of the
+paint projection for depth and the actual lane pitch at the tire-contact
+row for lateral position. Traffic uses `ref\Retro Vehicle Sprite Sheet.png`
 and `ref\Retro Racing Vehicles Pixel Sprite Sheet.png`; the cone and
 spilled-oil barrel come from `ref\Pixel Roadwork Sprite Sheet.png`.
 
 Each contact with traffic or an on-road obstacle lights one **DMG**
-segment. A cone flies away and costs 20 km/h. Oil and traffic cut speed
-to a quarter. All hits shake and spin the car. Traffic hits also trigger
+segment. A cone tumbles away and costs 20 km/h. Oil and traffic cut speed
+to a quarter. Hits shake and spin the car, with dust, skid marks, debris
+and persistent rear damage. Traffic hits also trigger
 a four-frame explosion. Effects use interrupt ticks, not distance, so
 they finish even at zero speed. The third hit ends the run. After the
-animation, press **Down** to clear damage and retry from the stopped
-position. Shoulder scenery stays outside the playable collision band.
+animation or at the results screen, press **Down** to return to the grid.
+Shoulder scenery stays outside the playable collision band.
 
 The checkered START gantry, starter and lights mark the beginning of
 each lap. Pass the FINISH gantry to loop straight into the next lap.
 Direction signs, billboards, cones, tires, flags, fences and barriers
-approach in three sizes. The road shows 42..64 rows below the town.
-There is no sound or backbuffer in this experiment.
-Boot the floppy, not the ROM: it loads executable code onto two RAM disks.
+approach in three sizes. Trees, streetlights and buildings have six
+scales. Daylight gives way to sunset on lap two and then to night.
+Headlights appear at night and inside the illuminated tunnel on each lap.
+AY channel A plays the engine with pitch changes at gear shifts, B plays
+the melody, and C alternates between bass, countdown, gravel, squeal
+and impact sounds. The road shows 42..64 rows below the town.
 
 The fixed 256 x 64 dashboard starts at y=192. `PANEL.BIN` supplies the
 two static overlay planes at boot. The instruments update at most once
 every four refreshes (~12.5 Hz): speed (0..224 km/h), automatic gear,
-a simulated RPM bar, lap number, moving time in seconds (capped at 255)
-and a schematic circuit. Red is the player's distance along the route;
-the two white dots are independent constant-speed pacers, not the nearby
-passing traffic. The pacers stop at the finish. Crossing the line resets
-them and the timer for the next lap. Stopping pauses the race clock.
+a simulated RPM bar, lap, position, lap time, best lap and a schematic
+circuit. Red is the player; the two white dots use the same positions
+as the numbered cars on the road. The clock keeps running when parked.
+Lap times use whole seconds, capped at 99. After lap three the game
+shows the finishing position.
 
 The build converts `src\skyline.png` into a 1,152-byte, one-bit skyline
 with solid blue sky, white clouds and a dithered town. At boot, the CPU
@@ -112,9 +122,7 @@ the transition from the previous and current center/paint keys.
 The game uses relative travel and horizon height to look up contact
 rows, then reads the projected road keys or predicts the remaining
 centers from the same slope and curvature registers. Compiled traffic
-sprites have shifts of 0, 2, 4 and 6
-pixels. The coupe uses `HILL9.BIN`; the truck, sedan and motorcycle
-share the tails of `HILL1.BIN`, `HILL6.BIN` and `HILL7.BIN` respectively.
+sprites have seven sizes and shifts of 0, 2, 4 and 6 pixels.
 `DRIVERS.BIN` maps at `$8000` on page 1 of the
 second RAM disk for the overlay pass. `SHIFT2.BIN`, `SHIFT4.BIN` and
 `SHIFT6.BIN` hold pre-shifted player poses at `$E000` on pages 1..3 of
@@ -131,8 +139,7 @@ the final eight scheduled after the next interrupt. There are no per-line
 beam checks, so the road can still show a partially updated line.
 
 The gantries use compiled word stores in `HILL0.BIN` and `HILL4.BIN`.
-`HILL8.BIN` now holds compiled explosions and roadwork sprites plus
-compact bitmap spin and dust frames instead of traffic position tables.
+`HILL8.BIN` holds compact bitmap spin and dust frames.
 At boot, the loader saves the resident game module at `$9000`, uses its
 normal RAM for the floppy directory and sector buffers, then restores
 the module before clearing video memory. No disk reads occur during play.
@@ -161,30 +168,37 @@ changes of curvature to smooth lateral motion at mid-distance.
 `HILL0.BIN` through `HILL7.BIN` contain sparse refresh lists in
 the `$8000` and `$E000` windows of disk one. Each list maps over
 the opposite plane, leaving its destination directly writable.
-The twelve `HILL` resources total 88,308 bytes across the existing two disks.
-Free bank tails total 11,458 bytes accessible to overlay programs and
-10,636 bytes in road windows that hide both sprite planes. These are
-fragmented, not single contiguous allocations. The release and audit
-ROMs leave 2,758 and 413 bytes respectively below the 32,000-byte limit.
+The twelve `HILL` resources total 75,794 bytes on the first two disks.
+Six more disks on ports `$20`, `$21`, `$40`, `$41`, `$80`, `$81`
+provide 23 executable/data pages of 8 KiB each at `$8000..$9FFF`:
 
-Holding the accelerator and alternating steering every 200 refreshes for 1,200
-refreshes, v6emul measured **1,200 renders / 71,884,804 CPU cycles = 50.08 fps**
-at 3 MHz, including active steering. `road-profile` checks the completion
-counter and compares consecutive screen images at each refresh. All 1,200
-refreshes had a completion and no consecutive scanouts were identical.
-This measures one drive, not a guarantee for every input sequence.
+| Files | Contents |
+| --- | --- |
+| `EXTA.BIN` | Race logic, AY, palette changes, countdown, results and tunnel |
+| `EXTB.BIN`..`EXTQ.BIN` | Two masked drawing pages per vehicle or hazard |
+| `EXTR.BIN` | Flag marshal |
+| `EXTS.BIN`..`EXTU.BIN` | Trees, streetlights, buildings |
+| `EXTV.BIN` | 128 hill profiles × 64 distance entries |
+| `EXTW.BIN` | Masked explosions, debris and rotating cones |
 
-Random PC sampling (600..1,400 cycles apart) estimated 27.0% waiting for
-vehicle/foreground alignment. The instruments took 1.7%
-and town/horizon work (including its raster wait) 2.3%. The 78 height
-changes had an average completion gap of 24.0 ms and a worst gap of
-32.3 ms. `road-test` saves `build\gameplay.png`, `build\race.png`, `build\crash.png`, `build\junctions.png`,
-`build\traffic.png`, `build\hills.png`,
-`build\offroad.png` and `build\turns.png` and checks road and overlay pixels,
-live car scanout, dashboard pixels, overtaking, impacts at rest, damage,
-retry, lap resets and both RAM disks. It then runs a separate instrumented
-build under `build\audit` to compare road stores with actual changed bytes.
-The release build omits store counting.
+The last page on disk 7 stores the pristine program for restart. Disk 2
+page 0 caches the dashboard at `$E000`. Release and audit programs use
+29,122 and 31,467 bytes of the 32,000-byte resident budget.
+
+At 3 MHz, `road-profile` measured **47.284 fps** over 1,200 refreshes
+with the accelerator held and steering corrections against drift.
+67 refreshes had no completed render; no consecutive scanouts were
+identical. The worst sampled completion interval was 42.6 ms. This is
+below the two-disk version's 50.08 fps, on a different drive. To check
+the original no-miss target, run
+`.\.venv\env\Scripts\python.exe src2\test.py --profile --strict`.
+
+`road-test` saves `build\grid.png`, `build\race.png` and `build\crash.png`.
+It checks all eight disks, road and overlay pixels, dashboard, overtaking,
+lighting, AY output ports, three hits, restart and finishing first.
+The separate instrumented build under `build\audit` compared 1,500
+consecutive road deltas with actual changed bytes: 113.4 stores/frame
+on average, 22..474, no redundant writes. Release omits store counting.
 
 ## Drive
 

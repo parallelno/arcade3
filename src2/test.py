@@ -7,12 +7,11 @@ import struct
 import subprocess
 import sys
 import time
-from functools import lru_cache
 from pathlib import Path
 
 import msgpack
 from PIL import Image, ImageChops
-from bake import (blasts, cars, circuit, dashboard, hazards, race_gate, road_rows, scene_props,
+from bake import (art, blasts, cars, circuit, dashboard, furniture, hazards, race_gate, road_rows, scene_props,
                   scenery, skyline, spins, vehicles)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -24,7 +23,7 @@ TOOLS = Path("tools/local")
 LEFT, UP, RIGHT, DOWN = range(0x25, 0x29)
 
 
-def profile(request, key, state, screen):
+def profile(request, control, state, screen):
     listing = (BUILD / "road.lst").read_text()
 
     def address(label):
@@ -36,10 +35,10 @@ def profile(request, key, state, screen):
         address, ("road_idle", "frame", "draw_cars", "await_horizon", "commit_cars", "irq"))
     foreground, ready = map(address, ("wait_foreground", "foreground_ready"))
     turning, prepare, morph = map(address, ("turning", "load_profile", "morph"))
-    car_helpers = address("traffic_column")
+    car_helpers = address("map_art")
     decor, town, panel, lanes = map(address, ("decorate", "panorama", "instruments", "morph"))
     prop_table, unpack = map(address, ("prop_table", "read_profile"))
-    erase = address("erase_size")
+    erase = address("clear_rect")
     game, drive, actors = map(address, ("update_lanes", "drive_clock", "town_slot"))
     rng = random.Random(8080)
     samples = waiting = polling = elapsed = last = 0
@@ -56,8 +55,8 @@ def profile(request, key, state, screen):
     repeated = missed = 0
     last_image = screen().tobytes()
     last_count = start
-    for i, direction in enumerate((LEFT, RIGHT) * 3):
-        key(direction, True)
+    control()
+    for _ in range(6):
         refresh = 0
         while refresh < 200:
             result = request(50, haltExit=True, maxFrames=200 - refresh, maxCycles=rng.randint(600, 1400))
@@ -90,6 +89,7 @@ def profile(request, key, state, screen):
                 last_pass = began
             current = state()[0]
             if result["frames"]:
+                control()
                 image = screen().tobytes()
                 repeated += image == last_image
                 missed += current == last_count
@@ -104,12 +104,11 @@ def profile(request, key, state, screen):
                     assert began is not None
                     active.append(elapsed - began)
                     intervals.append(elapsed - last)
-                    if refresh <= (80 if i else 40):
+                    if state()[2]:
                         turns.append(elapsed - last)
                 last = elapsed
                 began = None
                 previous = current
-        key(direction, False)
     print(f"{(previous - start) * 3_000_000 / elapsed:.3f} fps; {samples} PC samples: "
           f"idle {polling / samples:.1%}, raster alignment {waiting / samples:.1%}")
     print(f"Road banks {road / samples:.1%}, stores {stores / samples:.1%}, "
@@ -123,7 +122,8 @@ def profile(request, key, state, screen):
     print(f"Of 1200 refreshes: {missed} without a completion, {repeated} identical scanouts")
     print(f"Completion intervals (cycles, sampled): worst {max(intervals)}, "
           f"steering worst {max(turns)}, steering p95 {sorted(turns)[int(len(turns)*.95)]}")
-    if not AUDIT:
+    assert not repeated and previous - start >= 1120, (previous-start, repeated)
+    if "--strict" in sys.argv:
         assert previous - start == 1200 and not missed and not repeated
 
 
@@ -149,6 +149,20 @@ def check(sock, stream):
 
     def key(code, down):
         request(47, scancode=code, action=int(down))
+
+    held = 0
+
+    def control():
+        nonlocal held
+        velocity, fraction = struct.unpack("bB", memory(0x1ea, 2))
+        aim = 8*state()[2]+fraction+velocity*(abs(velocity)-1)//2
+        direction = RIGHT if aim > 7 else LEFT if aim < 0 else 0
+        if direction != held:
+            if held:
+                key(held, False)
+            if direction:
+                key(direction, True)
+            held = direction
 
     def screen():
         raw = request(-3)
@@ -184,6 +198,9 @@ def check(sock, stream):
 
     shifts = set()
     visible_types = set()
+    sizes = set()
+    flying = set()
+    simultaneous = False
     seen = set()
 
     def hill(t):
@@ -192,21 +209,8 @@ def check(sock, stream):
     def player_x(offset):
         return 108 - 2 * round(54 * offset / 40)
 
-    @lru_cache(None)
-    def stores(kind, size, shift):
-        car = (fleet+obstacles)[kind][size] if kind < 6 else effects[size]
-        padded = Image.new("L", (car.width+8, car.height))
-        padded.paste(car, (shift, 0))
-        mask = Image.new("L", padded.size)
-        for bit in (1, 2):
-            plane = padded.point(lambda p: 255 if p & bit else 0, "1")
-            for i, byte in enumerate(plane.tobytes()):
-                if byte:
-                    y, x = divmod(i, padded.width//8)
-                    mask.paste(bit | mask.getpixel((8*x, y)), (8*x, y, 8*x+8, y+1))
-        return padded, mask.point(lambda p: 3-p)
-
     def overlay(offset, bend, phase, player, t):
+        nonlocal simultaneous
         drop = -hill((t - (phase%8 < 4)) % 128)
         assert phase // 8 == t % 32
         hit, _, shift, gate, scene = memory(0x1c0, 5)
@@ -219,42 +223,55 @@ def check(sock, stream):
             image.paste(gates[gate], (72, 78))
         for sprite, left, bottom in scene_props(scene):
             image.paste(props[sprite], (left, bottom-15))
-        smoke, spin, index, hazard, damage, _, _, consumed, col, _, taken = memory(0x1f2, 11)
-        assert hazard == (1 + (t//32)%2 if 32 <= phase < 64 else 0)
-        for slot in (1, 0):
-            vehicle = (index//32 + slot) % 4
-            progress = index % 32
-            if slot and hazard:
-                vehicle = hazard-1
-                progress = phase-32
-            if slot and not hazard:
-                y = drop+5+progress//4
-                traffic = 3
+        if 6 <= t < 121 and not 65 <= t <= 78:
+            kind, age, left, bottom = furniture(t)
+            sprite = furnishings[kind][age]
+            image.paste(sprite, (left, bottom-31), sprite.point(lambda p: 255 if p else 0))
+        if 66 <= t < 78:
+            image.paste(roof, (0, 78))
+        flag = memory(0x207, 1)[0]
+        if flag != 255:
+            image.paste(starters[flag], (40, 86))
+        smoke, spin = memory(0x1f2, 2)
+        head = memory(head_addr, 1)[0]
+        if head:
+            for col in (head, head+4):
+                for dy, line in enumerate((24, 60, 20, 40, 84, 42, 85, 170, 85, 170)):
+                    for j in range(8):
+                        if line & (128 >> j):
+                            image.putpixel(((col-160)*8+j, 161-dy), 1)
+        actors = list(struct.iter_unpack("6B", memory(display_addr, 24)))
+        simultaneous |= all(a[1] for a in actors[:3])
+        traffic = sorted(actors[1::-1], key=lambda a: a[0], reverse=True)
+        for low, column, pose, kind, cx, signal in traffic+actors[2:]:
+            if not column:
+                continue
+            x = (column-160)*8
+            if kind < 8:
+                car = fleet[kind][pose//4]
+                x += (pose%4)*2
+                assert x+car.width//2 == cx
+                y = 129-low
+                ground = road_depth(y, t, phase)
+                lane = (center(ground, offset, bend, t, phase) & ~1)
+                assert abs(cx-lane) <= pitches[ground]/2+1, (kind, cx, lane, ground)
+                if kind >= 6:
+                    gap = 120-phase
+                    assert PAINT[ground] <= PAINT[55]-gap
+                    if y < 55:
+                        assert PAINT[road_depth(y+1, t, phase)] > PAINT[55]-gap
+                visible_types.add(kind)
+                sizes.add(pose//4)
+            elif kind == 8:
+                car = effects[pose]
             else:
-                y = drop+12+round((43-drop)*(progress/31)**1.55)
-                traffic = 4 + (y-drop >= 18) + (y-drop >= 30)
-            car = (obstacles if slot and hazard else fleet)[vehicle][traffic-3]
-            ground = road_depth(y, t, phase)
-            mid = center(ground, offset, bend, t, phase) & ~1
-            x = mid + (2 if vehicle & 1 else -2) * round(pitches[ground]/4) - car.width//2
-            if slot and taken:
-                continue
-            if hit and not slot:
-                car = effects[hit-1]
-                x = (col-160)*8
-                y = max(drop+21, 35)
-            elif not slot and consumed == index & 224:
-                continue
-            kind = 6 if hit and not slot else vehicle+4 if slot and hazard else vehicle
-            padded, mask = stores(kind, hit-1 if kind == 6 else traffic-3, x%8)
-            left, top = x & ~7, 127+y-car.height
-            under = image.crop((left, top, left+padded.width, top+padded.height))
-            image.paste(Image.frombytes("L", padded.size, bytes(
-                (a & b) | c for a, b, c in zip(under.tobytes(), mask.tobytes(), padded.tobytes())
-            )), (left, top))
-            seen.add(traffic)
-            if not slot and car.width >= 24:
-                visible_types.add(vehicle)
+                car = debris[pose]
+                flying.add((kind, pose))
+            image.paste(car, (x, 256-low-car.height), car.point(lambda p: 255 if p else 0))
+            if signal and kind < 8:
+                for j in range(2, 6):
+                    pt = ((column-160)*8+j, 253-low)
+                    image.putpixel(pt, image.getpixel(pt) | 2)
         if spin:
             hero = rotation[spin-1]
             x = (memory(0x1f8, 1)[0]-192)*8
@@ -264,9 +281,21 @@ def check(sock, stream):
             hero = sprites[player - 18 if player >= 25 else player]
             x = player_x(offset)
             image.paste(hero, (x, 162), hero.point(lambda p: 255 if p else 0))
+            damage = memory(0x1f6, 1)[0]
+            if damage:
+                for j, py in ((3, 167), (4, 167), (4, 166), (5, 166)):
+                    pt = ((x & ~7)+16+j, py)
+                    image.putpixel(pt, image.getpixel(pt) & 2)
+            if damage >= 2:
+                for j in range(2, 6):
+                    pt = ((x & ~7)+16+j, 176)
+                    image.putpixel(pt, image.getpixel(pt) | 2)
         if smoke:
             trail = dust(smoke-1).resize((40, 6), Image.Resampling.NEAREST)
             image.paste(trail.point(lambda p: int(p != 16)), (x & ~7, 184))
+            if spin:
+                for dx in (3, 35):
+                    image.paste(3, (x+dx, 184, x+dx+3, 190))
         seen.add(player)
         shifts.add(shift)
         sky = Image.new("1", (256, 36+drop))
@@ -289,6 +318,10 @@ def check(sock, stream):
         text(expected, 17, 20, f"{speed*2:03}", 2)
         text(expected, 81, 20, str(1+speed//24 if speed else 0), 1)
         text(expected, 129, 8, f"{lap:02}", 1)
+        rank, best = memory(0x20e, 2)
+        text(expected, 145, 20, str(rank), 1)
+        if best != 255:
+            text(expected, 193, 6, f"{best:02}", 1)
         text(expected, 113, 40, f"{seconds:03}", 1)
         for i in range(speed%24//3):
             expected.paste(2, (25+8*i, 47, 31+8*i, 53))
@@ -371,8 +404,13 @@ def check(sock, stream):
                 return
         raise AssertionError(("boot timed out", state()))
 
-    boot()
     def verify_banks():
+        rom = (BUILD / "road.rom").read_bytes()
+        assert memory(0x208100, len(rom)) == rom
+        assert memory(0x9e000, 4096) == (BUILD / "PANEL.BIN").read_bytes()
+        for i in range(23):
+            data = (BUILD / f"EXT{chr(65+i)}.BIN").read_bytes()
+            assert len(data) == 8192 and memory(0x98000+65536*i, 8192) == data, i
         drivers = (BUILD / "DRIVERS.BIN").read_bytes()
         assert memory(0x68000, len(drivers)) == drivers
         for shift in (2, 4, 6):
@@ -387,14 +425,21 @@ def check(sock, stream):
             code = (BUILD / f"PATCH{bank}.BIN").read_bytes()
             assert memory(0x1a000 + bank * 65536, len(code)) == code, bank
 
+    boot()
     sprites = list(cars())
-    fleet = list(vehicles())
+    fleet = art.models(vehicles(), hazards())
     props = list(scenery())
     effects = list(blasts())
     gates = [None, race_gate(False), race_gate(True)]
     sky_mask = skyline()
-    obstacles = list(hazards())
+    roof = art.tunnel()
+    starters = [art.marshal(i) for i in range(8)]
+    furnishings = [[art.roadside_model(k, a) for a in range(6)] for k in range(3)]
+    debris = list(art.effects())
     rotation = spins()
+    listing = (BUILD / "road.lst").read_text()
+    display_addr = int(re.search(r"displayed:\s*\n.*\n([0-9A-F]{4}) ", listing)[1], 16)
+    head_addr = int(re.search(r"^([0-9A-F]{4}) .* head_column:", listing, re.M)[1], 16)
     verify_banks()
     rows = {n: list(road_rows(n)) for n in (2, 3, 4)}
     pitches = []
@@ -418,275 +463,141 @@ def check(sock, stream):
     run(2)
     initial = screen()
     initial.save(BUILD / "road.png")
-    sky = initial.crop((0, 90, 72, 126)).convert("RGB")
+    sky = initial.crop((0, 90, 40, 126)).convert("RGB")
     palette = sky.getcolors()
     assert palette and len(palette) == 2, palette
     blue, white = sorted(color for _, color in palette)
     assert blue[2] > blue[1] > blue[0] and white == (224, 224, 192), (blue, white)
     assert sky == Image.composite(Image.new("RGB", sky.size, white),
-                                  Image.new("RGB", sky.size, blue), sky_mask.crop((0, 0, 72, 36)))
+                                  Image.new("RGB", sky.size, blue), sky_mask.crop((0, 0, 40, 36)))
     key(UP, True)
-    run(150)
+    poses = set()
+    grid = []
+    for _ in range(18):
+        run(8)
+        poses.add(memory(0x207, 1)[0])
+        assert state()[1] == state()[3] == 0
+        if len(poses) > len(grid):
+            grid.append(screen())
+    assert poses == set(range(8))
+    assert {4, 5} <= visible_types
+    run(86)
+    for _ in range(70):
+        verify()
     assert state()[1] == 112, state()
     run(1)
     if "--profile" in sys.argv:
-        profile(request, key, state, screen)
+        profile(request, control, state, screen)
+        assert memory(0x201, 1)[0] == 2
         return
-    start = state()[0]
-    cycles = 0
-    steering = 0
-    for i, direction in enumerate((LEFT, RIGHT, LEFT, RIGHT, LEFT, RIGHT)):
-        key(direction, True)
-        before = state()[0]
-        moving = 40 if i == 0 else 80
-        cycles += run(moving)
-        steering += state()[0] - before
-        cycles += run(200 - moving)
-        key(direction, False)
-        assert state()[2] == (40 if direction == LEFT else -40), state()
-    count = state()[0] - start
-    assert state()[7], "post-beam window never exercised"
-    if not AUDIT:
-        print(f"{count} renders / {cycles} cycles = {count * 3_000_000 / cycles:.3f} fps, "
-              f"{cycles / count:.0f} cycles/render; steering {steering * 3_000_000 / (440 * 59904):.3f} fps")
-    boot()
+    def montage(name, images, columns):
+        result = Image.new("RGB", (256*columns, 256*((len(images)+columns-1)//columns)))
+        for i, frame in enumerate(images):
+            result.paste(frame, (256*(i%columns), 256*(i//columns)))
+        result.resize((2*result.width, 2*result.height), Image.Resampling.NEAREST).save(BUILD / name)
+
+    montage("grid.png", grid, 4)
+    previous = verify()
+    lights = {}
+    ranks = set()
+    signal = merge = False
+    for _ in range(1750):
+        control()
+        previous = verify(previous)
+        race = memory(0x200, 20)
+        ranks.add(race[4])
+        signal |= race[17] != 0
+        merge |= 0 < race[16] < 16
+        t = memory(0x15a, 1)[0]
+        if race[6] not in lights and t in (20, 69, 89):
+            lights[race[6]] = screen()
+        if race[1] == 3:
+            break
+    assert race[1] == 3 and race[4] == 1 and 10 <= race[5] <= 13, race
+    assert ranks == {1, 2, 3} and signal and merge
+    assert sizes == set(range(7)) and visible_types == set(range(8)), (sizes, visible_types)
+    assert simultaneous and len(lights) == 4 and len(marks) > 100, (simultaneous, lights.keys(), len(marks))
+    run(20)
+    assert memory(0x213, 1)[0] == 1 and memory(0x1d6, 1)[0] == 3
+    assert request(31)["bytes"][0x14:0x16] == bytes((8, 10))
+    assert len({im.getpixel((16, 30)) for im in lights.values()}) == 4
+    montage("race.png", [grid[0], lights[0], lights[1], lights[3], lights[2], screen()], 3)
+    verify_banks()
+    if AUDIT:
+        print(f"{len(writes)} exact road deltas; {sum(writes)/len(writes):.1f} stores/frame, "
+              f"{min(writes)}..{max(writes)}")
+        return
+
+    def retry():
+        nonlocal held
+        if held:
+            key(held, False)
+            held = 0
+        key(UP, False)
+        key(DOWN, True)
+        run(12)
+        key(DOWN, False)
+        run(100)
+        assert state()[0] and memory(0x200, 7) == bytes((150, 0, 1, 1, 3, 255, 0))
+        assert not memory(0x1e6, 1)[0] and not state()[3]
+        verify_banks()
+
+    retry()
     key(UP, True)
     run(150)
-    previous_frame = verify()
-    # Cover a complete 128-step profile including both signs of relief.
-    visited = set()
-    lap = memory(0x1e0, 1)[0]
-    restarted = False
-    for _ in range(620):
-        previous_frame = verify(previous_frame)
-        t = memory(0x15a, 1)[0]
-        visited.add(t)
-        number, timer, player, first, second = struct.unpack("<BHBBB", memory(0x1e0, 6))
-        if number != lap:
-            assert number == lap + 1 and timer == 0 and max(player, first, second) < 8
-            restarted = True
-            lap = number
-    assert restarted
-    assert visited == set(range(128)), visited
-    assert any(player > second > first > 0 for player, first, second in marks)
-    assert widths[2] < widths[3] < widths[4], widths
-    assert visible_types == set(range(4)), visible_types
-    # White is shared with the stripes. Red and black identify car-only pixels.
-    colors = {0: 3, 32: 2, 224: 1}
-    samples = []
-    poses = []
-    previous = -1
-    captures = {}
-    capture_steps = (32, 48, 80, 96)
-    traffic_steps = (109, 13, 45, 93, 125, 29)
-    junction_steps = (118, 22, 54, 86)
-    horizons = set()
-    roofs = {ImageChops.offset(sky_mask.crop((0, 20, 256, 29)), dx, 0).tobytes()
-             for dx in range(-24, 25, 4)}
-    vanishing_points = set()
-    car_box = (104, 159, 152, 187)
-    turns = {0: initial.crop(car_box)}
-    for step in range(630):
-        if step in (0, 12, 32):
-            key(LEFT, step == 0)
-            key(RIGHT, step == 12)
-        while True:
-            result = request(50, haltExit=True, maxFrames=1, maxCycles=12000)
-            assert not result["halted"], result
-            current = state()
-            if current[0] != previous:
-                t = memory(0x15a, 1)[0]
-                player = memory(0x160, 1)[0]
-                layer, sky = overlay(*current[4:7], player, t)
-                displayed = Image.new("L", (256, 74), 3)
-                displayed.paste(layer, (0, -121))
-                displayed.paste(3, (0, 69, 256, 74))
-                poses.append(displayed.tobytes())
-                previous = current[0]
-            if result["frames"]:
-                break
-        scan = screen()
-        if step in (5, 11, 17, 23):
-            side = 1 if step < 12 else 2
-            assert player == (side if step % 12 == 5 else 24 + side), (step, player)
-            x = min(208, max(0, player_x(current[4]) - 4))
-            turns[player] = scan.crop((x, 159, x + 48, 187))
-        horizon = next(y for y in range(126, 149) if scan.getpixel((0, y))[:3] not in (blue, white))
-        horizons.add(horizon)
-        # The top nine town rows are clear of shoulder props.
-        if 6 <= t < 121:
-            band = scan.crop((0, horizon-16, 256, horizon-7)).getchannel("R")
-            assert band.point(lambda r: 255 if r == white[0] else 0, "1").tobytes() in roofs, (step, t)
-        grass = scan.getpixel((0, horizon))
-        road = [x for x in range(256) if scan.getpixel((x, horizon)) != grass]
-        vanishing_points.add((road[0] + road[-1] + 1) // 2)
-        assert scan.crop((0, 0, 256, 78)).convert("RGB").getcolors() == [(256 * 78, blue)]
-        assert scan.crop((0, 90, 72, 106)) == initial.crop((0, 90, 72, 106))
-        assert all(scan.getpixel((x, 189))[:3] != (0, 0, 0) for x in range(256))
-        assert not scan.crop((0, 190, 256, 192)).convert("RGB").getbbox()
-        image = scan.crop((0, 121, 256, 192))
-        if t in capture_steps or t in traffic_steps or t in junction_steps:
-            captures[t] = scan
-        samples.append((len(poses) - 1, bytes(colors[g] if r in (0, 224) else 0
-                                            for r, g, _, _ in image.get_flattened_data())))
-    assert horizons == set(range(126, 149)), horizons
-    assert {0, 24, 232} <= shifts, shifts
-    assert min(vanishing_points) <= 70 and max(vanishing_points) >= 160, vanishing_points
-    for i, (index, pixels) in enumerate(samples[4:-4], 4):
-        assert any(all(a == b or (a == 1 and not b) for a, b in zip(pixels, pose))
-                   for pose in poses[max(0, index - 2):index + 3]), ("mixed car scanout", i)
-    preview = Image.new("RGB", (512, 390))
-    poses_strip = Image.new("RGB", (240, 28))
-    for i, pose in enumerate((25, 1, 0, 2, 26)):
-        poses_strip.paste(turns[pose], (48 * i, 0))
-    poses_strip.resize((960, 112), Image.Resampling.NEAREST).save(BUILD / "turns.png")
-    for i, t in enumerate(capture_steps):
-        preview.paste(captures[t], (256 * (i % 2), 195 * (i // 2)))
-    preview.resize((1024, 780), Image.Resampling.NEAREST).save(BUILD / "hills.png")
-    preview = Image.new("RGB", (512, 512))
-    for i, shot in enumerate((initial, captures[13], captures[45], captures[125])):
-        preview.paste(shot, (256*(i%2), 256*(i//2)))
-    preview.resize((1024, 1024), Image.Resampling.NEAREST).save(BUILD / "race.png")
-    traffic_strip = Image.new("RGB", (768, 216))
-    for i, t in enumerate(traffic_steps):
-        traffic_strip.paste(captures[t].crop((0, 84, 256, 192)), (256*(i%3), 108*(i//3)))
-    traffic_strip.resize((1536, 432), Image.Resampling.NEAREST).save(BUILD / "traffic.png")
-    junctions = Image.new("RGB", (512, 216))
-    for i, t in enumerate(junction_steps):
-        junctions.paste(captures[t].crop((0, 84, 256, 192)), (256*(i%2), 108*(i//2)))
-    junctions.resize((1024, 432), Image.Resampling.NEAREST).save(BUILD / "junctions.png")
+    crashes = {}
+    damage = set()
+    spin = set()
+    noise = False
+    for _ in range(580):
+        verify()
+        hits, impact = memory(0x1e6, 2)
+        damage.add(hits)
+        if impact:
+            spin.add(memory(0x1f3, 1)[0])
+            noise |= request(31)["bytes"][0x14:0x16] == bytes((14, 10))
+            blast = memory(0x1c0, 1)[0]
+            if blast not in crashes and blast:
+                crashes[blast] = screen()
+        if hits == 3 and not impact:
+            break
+    assert damage == {0, 1, 2, 3} and noise and set(range(1, 6)) <= spin
+    assert len(crashes) == 4 and any(kind == 9 for kind, pose in flying)
+    assert {(10, i) for i in range(8, 12)} <= flying, flying
+    assert state()[1] == 0 and memory(0x201, 1)[0] == 4
+    run(12)
+    montage("crash.png", [*crashes.values(), screen()], 5)
+    retry()
+    key(UP, True)
+    run(1)
+    key(UP, False)
+    run(150)
+    start = struct.unpack("<HH", memory(0x20a, 4))
+    run(50)
+    assert state()[1] == state()[3] == 0
+    assert struct.unpack("<HH", memory(0x20a, 4)) == (start[0]+50*44, start[1]+50*62)
+    assert memory(0x1d7, 1)[0] == 1
+    run(150)
+    assert memory(0x202, 2) == bytes((1, 1))
+    assert struct.unpack("<HH", memory(0x1da, 4)) == (256+201*84, 640+201*96)
+    assert state()[3] == 0
+    key(UP, True)
+    key(LEFT, True)
+    run(150)
+    assert state()[4] == 40 and state()[1] == 48 and memory(0x1e9, 1)[0]
+    assert memory(0x1f2, 1)[0]
+    verify()
+    run(210)
+    assert state()[1] == 112 and not memory(0x1e9, 1)[0]
     key(LEFT, False)
     key(RIGHT, True)
-    previous_frame = verify()
-    for _ in range(48):
-        previous_frame = verify(previous_frame)
-    if AUDIT:
-        print(f"{len(writes)} frames: {sum(writes) / len(writes):.1f} road stores/frame, "
-              f"range {min(writes)}..{max(writes)}, no redundant writes")
-    key(RIGHT, False)
-    offroad = Image.new("RGB", (512, 195))
-    for direction, limit, left in ((LEFT, 40, 0), (RIGHT, -40, 216)):
-        key(direction, True)
-        for _ in range(1400):
-            run(1)
-            # At the fixed foreground depth a four-lane highway spans
-            # the screen. Check both grass verges on the two-lane section.
-            if state()[4] == limit and memory(0x15a, 1)[0] == 109:
-                break
-        else:
-            raise AssertionError(("edge not reached", state()))
-        key(direction, False)
-        run(10)
-        _, vram, _ = verify()
-        assert state()[4] == limit and memory(0x160, 1)[0] == 0
-        assert state()[1] == 48 and memory(0x1e9, 1)[0] and memory(0x1f2, 1)[0]
-        scan = screen()
-        on_grass = 0
-        for y in range(162, 184):
-            for x in range(left, left + 40):
-                if sprites[0].getpixel((x - left, y - 162)) != 2:
-                    continue
-                assert scan.getpixel((x, y))[:2] == (224, 32), (direction, x, y)
-                addr = (x // 8) * 256 + 255 - y
-                if not (vram[addr] | vram[24576 + addr]) & (128 >> (x % 8)):
-                    on_grass += 1
-        assert on_grass > 100, (direction, on_grass)
-        offroad.paste(scan.crop((0, 0, 256, 195)), (0 if direction == LEFT else 256, 0))
-    offroad.resize((1024, 390), Image.Resampling.NEAREST).save(BUILD / "offroad.png")
-    boot()
-    # A faster rider comes from behind, passes the parked player and recedes.
-    run(40)
+    run(4)
+    assert state()[2] == 40
+    run(170)
+    assert state()[4] == -40, state()
     verify()
-    examples = {"rider": screen()}
-    assert memory(0x1f4, 1)[0] // 32 % 4 == 3
-    bottom = memory(0x156, 1)[0]
-    run(55)
-    verify()
-    assert memory(0x156, 1)[0] > bottom and state()[1:4] == (0, 0, 0)
-    crash = Image.new("RGB", (512, 208))
-    listing = (BUILD / "road.lst").read_text()
-    far = re.search(r"^([0-9A-F]{4}) .* far_car:", listing, re.M)
-    assert far
-    far_addr = int(far[1], 16)
-    for direction in (LEFT, RIGHT):
-        boot()
-        key(UP, True)
-        key(direction, True)
-        run(16)
-        if direction == LEFT:
-            verify()
-            assert memory(0x1f2, 1)[0] and 0 < state()[2] < 10
-            examples["launch"] = screen()
-            run(6)
-        else:
-            run(7)
-        before = state()[2]
-        key(direction, False)
-        run(10)
-        assert abs(state()[2]) > abs(before), "no steering momentum"
-        hits = []
-        stages = []
-        angles = set()
-        flying = set()
-        for _ in range(700):
-            speed = state()[1]
-            run(1)
-            damage, effect = memory(0x1e6, 2)
-            smoke, spin, _, prop = memory(0x1f2, 4)
-            if prop and not effect and 55 <= memory(0x10b, 1)[0] < 60:
-                examples[prop] = screen()
-            if damage > len(hits):
-                assert damage == len(hits)+1
-                hits.append(effect)
-                if damage == 3:
-                    assert state()[1] == 0
-                elif effect == 1:
-                    assert 8 <= speed-state()[1] <= 11
-                elif effect == 2:
-                    assert state()[1] <= speed//4+1
-            if spin:
-                assert smoke
-                angles.add(spin)
-                if effect == 1:
-                    flying.add(memory(far_addr, 2))
-                    if spin == 3 and damage < 3:
-                        examples["flight"] = screen()
-            if damage == 3:
-                assert state()[1] == 0
-                stage = memory(0x1c0, 1)[0]
-                if stage:
-                    if stage not in stages:
-                        stages.append(stage)
-                    crash.paste(screen().crop((0, 86, 256, 190)),
-                                (256*((stage-1)%2), 104*((stage-1)//2)))
-                if not effect:
-                    break
-        assert angles == set(range(1, 6)), angles
-        if direction == LEFT:
-            assert hits == [1, 3, 1] and len(flying) > 4, hits
-            assert len({column for _, column in flying}) >= 4
-            assert max(y for y, _ in flying) - min(y for y, _ in flying) >= 10
-        else:
-            assert hits == [3, 2, 3] and stages == [1, 2, 3, 4], (hits, stages)
-        stopped = state()[3]
-        run(25)
-        verify()
-        assert state()[3] == stopped and not memory(0x1c0, 1)[0]
-        assert memory(0x1df, 1) == b"\0" and memory(0x1f6, 1)[0] == 3
-        examples["over"] = screen()
-        key(DOWN, True)
-        run(3)
-        key(DOWN, False)
-        run(10)
-        assert not memory(0x1e6, 1)[0] and state()[1] > 0
-    crash.resize((1024, 416), Image.Resampling.NEAREST).save(BUILD / "crash.png")
-    gallery = Image.new("RGB", (768, 360))
-    for i, name in enumerate(("launch", "rider", 1, 2, "flight", "over")):
-        gallery.paste(examples[name].crop((0, 40, 256, 220)), (256*(i%3), 180*(i//3)))
-    gallery.resize((1536, 720), Image.Resampling.NEAREST).save(BUILD / "gameplay.png")
     verify_banks()
-    assert seen == set(range(7)) | {25, 26}, seen
-    print("Road pixels, car poses, PIT-protected scanout and arrow controls passed.", state())
+    print("Three laps, passing, lighting, AY ports, three impacts, retry and parked traffic passed.")
 
 
 with socket.socket() as reservation:

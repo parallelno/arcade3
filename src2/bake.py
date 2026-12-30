@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from PIL import Image, ImageChops, ImageDraw
 from race import ATLAS, PAINT, SRC, coupe, cutout, dust, explosions, roadside, street, text
+import art
 
 AUDIT = "--audit" in sys.argv
 OUT = Path("build/audit" if AUDIT else "build")
@@ -262,12 +263,7 @@ def vehicles():
                 for x in (4, 24):
                     pen.line((x, 10, x+3, 10), 2)
                     pen.point((x, 10), 1)
-            yield [image.resize(size, Image.Resampling.NEAREST)
-                   for size in ((8, 6), (16, 10), (24, 16), (32, 22))]
-
-
-# Traffic directories share the space after the road refresh lists.
-FLEET = ((9, 0xe000), (1, 0xee00), (6, 0x9000), (7, 0xf200))
+            yield image
 
 
 def hazards():
@@ -278,8 +274,7 @@ def hazards():
             if a >= 100:
                 color = 1 if g > 125 else 2 if r > 96 else 3
                 image.putpixel(((32-width)//2+i%width, i//width+2), color)
-        yield [image.resize(size, Image.Resampling.NEAREST)
-               for size in ((8, 6), (16, 10), (24, 16), (32, 22))]
+        yield image
 
 
 def spins():
@@ -312,24 +307,10 @@ def effects_data():
     return data
 
 
-def car_code(shift=0, vehicle=None, visible=None):
+def car_code(shift=0):
     sprites = list(cars())
     frames = sprites[:3] + [None]*4 + sprites[3:7] + [None]*14 + sprites[7:]*2 + sprites[1:3]
     origin = 0xe000 if shift else 0x8000
-    if vehicle == -1:
-        origin = 0x9700
-        frames = [None]*128
-        frames[6::32] = list(blasts())
-    elif vehicle is not None:
-        origin = FLEET[vehicle][1] if vehicle < 4 else (0x8000, 0x8600)[vehicle-4]
-        frames = [None]*128
-        fleet = list(vehicles())[vehicle] if vehicle < 4 else list(hazards())[vehicle-4]
-        for pose, height, alignment in visible:
-            image = fleet[pose-3]
-            index = pose if height == image.height else height + (10 if pose == 3 else 15)
-            padded = Image.new("L", (image.width+8, height))
-            padded.paste(image, (alignment, 0))
-            frames[index + 16*alignment] = padded
     code = [f".org {origin}",
             "    .word " + ", ".join(f"car_{i}" if frames[i] and (not shift or i < 3 or i >= 25) else "0"
                                      for i in range(len(frames)))]
@@ -361,20 +342,8 @@ def car_code(shift=0, vehicle=None, visible=None):
             for x in range(0, sprite.width, 8):
                 if x:
                     code.append("    inr h")
-                top, bottom = 0, sprite.height
-                if vehicle is not None:
-                    column = sprite.crop((x, 0, x+8, sprite.height))
-                    bounds = column.point(lambda v: v & bit).getbbox()
-                    if not bounds:
-                        continue
-                    top, bottom = bounds[1], bounds[3]
-                skip = sprite.height - bottom
-                if skip > 3:
-                    code.extend(["    mov a, d", f"    adi {skip}", "    mov l, a"])
-                else:
-                    code.append("    mov l, d")
-                    code.extend(["    inr l"] * skip)
-                for y in reversed(range(top, bottom)):
+                code.append("    mov l, d")
+                for y in reversed(range(sprite.height)):
                     # Clip the old footprint to the previously visible road.
                     if index in (7, 8):
                         code.extend(["    mov a, l", "    cmp e", f"    jnc clipped_{index}_{plane}_{x}"])
@@ -383,9 +352,6 @@ def car_code(shift=0, vehicle=None, visible=None):
                     value = sum(128 >> j for j, p in enumerate(pixels) if p & bit)
                     if 7 <= index < 11:
                         code.append("    mov m, b")
-                    elif vehicle is not None and not value:
-                        # Old traffic is erased before either vehicle is drawn.
-                        pass
                     elif (index < 3 or index in (25, 26)) and mask:
                         if mask != 255:
                             code.extend(["    mov a, m", f"    ani {mask}"])
@@ -396,7 +362,7 @@ def car_code(shift=0, vehicle=None, visible=None):
                         code.append("    mov m, c")
                     else:
                         code.append(f"    mvi m, {value}" if value else "    mov m, b")
-                    if y > top:
+                    if y:
                         code.append("    inr l")
                 if index in (7, 8):
                     code.append(f"clipped_{index}_{plane}_{x}:")
@@ -458,10 +424,6 @@ def race_gate(finish):
         for x in range(33, 80, 10):
             pen.ellipse((x, 20, x+6, 26), 2)
             pen.point((x+2, 21), 1)
-        with Image.open(SRC.parent / "ref" / "Retro Racing Flag Girl Sprite Sheet.png") as sheet:
-            flag = cutout(sheet, (54, 0, 414, 470), (21, 27))
-            flag = flag.point([1,3,3,3,2,3,1,1,3,1,3,1,1,3,1,2,0] + [0]*239)
-            image.paste(flag, (11, 21), flag.point(lambda p: 255 if p else 0))
     return image
 
 
@@ -543,7 +505,7 @@ def prop_code(first):
 
 def scene_props(t):
     # Keep the shoulders clear of the player band and the gantry.
-    if t < 5 or t >= 122:
+    if t < 5 or t >= 122 or 65 <= t <= 78:
         return []
     drop = round(11 * (1 - math.cos(math.pi * min(t, 96) / 48)))
     sweep = 64 - abs(2*(t%64)-64)
@@ -551,6 +513,8 @@ def scene_props(t):
     bend = -round(heading/6)
     props = []
     for side in (-1, 1):
+        if (side < 0) == bool((t//16) % 2):
+            continue
         age = (t + (8 if side == 1 else 0)) % 16
         y = drop + 4 + round(age*(29-drop)/15)
         z = profile(t)[y]
@@ -572,6 +536,14 @@ def scene_props(t):
             kind = int(heading < 0)
         props.append((kind*3 + age//6, x, 126+y))
     return props
+
+
+def furniture(t):
+    age = t % 16
+    size = min(5, age*6//16)
+    left = (t//16) % 2
+    column = max(0, 4-age//3)
+    return t//16 % 3, size, (column if left else 29-column)*8, 137+age*3//2
 
 
 def blasts():
@@ -605,11 +577,12 @@ def dashboard():
         pen.rounded_rectangle((left, 3, right, 59), 5, outline=0)
     for x, y, label in ((16, 10, "SPEED"), (43, 26, "KMH"), (77, 10, "GEAR"),
                         (9, 39, "RPM"), (109, 10, "LAP"), (109, 30, "TIME"),
-                        (147, 43, "S"), (169, 8, "CIRCUIT"), (197, 38, "S"), (210, 38, "F")):
+                        (147, 43, "S"), (169, 8, "BEST"), (197, 38, "S"), (210, 38, "F")):
         text(panel, x, y, label, 1, 1)
     for x in range(24, 96, 8):
         pen.line((x, 41, x+5, 41), 2 if x >= 80 else 0)
     text(panel, 41, 10, "DMG", 1, 1)
+    text(panel, 110, 19, "POS", 1, 1)
     for x in (56, 62, 68):
         pen.rectangle((x, 10, x+3, 14), 0)
     route = list(circuit())
@@ -741,7 +714,36 @@ def refresh_tables(road):
         yield bank//2, 1 if bank & 1 else -1, data
 
 
+def expansion():
+    def save(index, data):
+        if len(data) > 8192:
+            raise ValueError(f"Extended page {index}: {len(data)} bytes")
+        (OUT / f"EXT{chr(65+index)}.BIN").write_bytes(data.ljust(8192, b"\0"))
+
+    def compile_page(index, frames, masked=False):
+        code = art.sprites(frames, masked)
+        save(index, assemble(f"EXT{chr(65+index)}", code))
+
+    for i, group in enumerate(art.models(vehicles(), hazards())):
+        for j, part in enumerate((group[:4], group[4:])):
+            compile_page(1+2*i+j, [(im, s) for im in part for s in range(0, 8, 2)], True)
+    compile_page(17, [(art.marshal(i), 0) for i in range(8)])
+    for i in range(3):
+        compile_page(18+i, [(art.roadside_model(i, age), 0) for age in range(6)])
+    projection = bytearray()
+    for step in range(128):
+        depths = profile(step) + list(range(40, 56))
+        drop = depths.count(-1)
+        for gap in range(64):
+            y = max((y for y, z in enumerate(depths) if z >= 0 and
+                     PAINT[z] <= PAINT[55]-gap), default=0)
+            projection.append(y if y-drop >= 5 else 0)
+    save(21, projection)
+    compile_page(22, [(frame, 0) for frame in (*art.effects(), *blasts())], True)
+
+
 def bake():
+    expansion()
     OUT.mkdir(exist_ok=True)
     panel = dashboard()
     data = bytearray()
@@ -805,7 +807,7 @@ def bake():
     for count in range(32, 0, -1):
         init.extend([f"fill_{count}:", "    mov m, c", "    inr h"])
     initial = assemble("INITIAL", [".org 0xd800", *init, "    ret"])
-    table = ['drivers_name: .text "DRIVERS BIN"',
+    table = ["ext_ports: .byte " + ",".join(map(str, art.PORTS)), 'drivers_name: .text "DRIVERS BIN"',
              f"drivers_load: .word drivers_name, 0x8000, {len(actors) + len(actors) % 2}",
              "    .byte 0"]
     for bank, entries in enumerate(banks):
@@ -831,29 +833,18 @@ def bake():
     table.extend([".align 4096", f'stores: .incbin "{OUT.as_posix()}/STORES.BIN"',
                   ".if stores != 0x2000", '    .error "transition target base moved"', ".endif"])
     extras = list(refresh_tables(road))
-    visible = [(pose, h, shift) for pose, h in enumerate((6, 10, 16, 22), 3)
-               for shift in (0, 2, 4, 6)]
     extras.extend([(4, -1, b""), (4, 1, b"")])
     extras.extend([(6, -1, profiles(True)), (7, -1, profiles(False))])
-    for vehicle, (index, origin) in enumerate(FLEET):
-        bank, window, data = extras[index]
-        offset = origin % 8192
-        assert len(data) <= offset
-        program = assemble(f"HILL{index}", car_code(vehicle=vehicle, visible=visible))
-        extras[index] = bank, window, data.ljust(offset, b"\0") + program + bytes(len(program)%2)
-    for index, offset, art in (
+    for index, offset, program in (
         (0, 0x1200, assemble("START", list(gate_code(False)))),
         (0, 0x1a00, assemble("CLEAR", list(gate_code(False, clear=True)))),
         (4, 0x1800, assemble("FINISH", list(gate_code(True)))),
-        (8, 0, assemble("CONE", car_code(vehicle=4, visible=visible))),
-        (8, 0x600, assemble("OIL", car_code(vehicle=5, visible=visible))),
         (8, 0x1200, effects_data()),
-        (8, 0x1700, assemble("BLAST", car_code(vehicle=-1))),
         (9, 0x1600, assemble("PROPS", [".org 0xf600", *prop_code(12)])),
     ):
         bank, window, data = extras[index]
         assert len(data) <= offset, (index, len(data), offset)
-        extras[index] = bank, window, data.ljust(offset, b"\0") + art + bytes(len(art)%2)
+        extras[index] = bank, window, data.ljust(offset, b"\0") + program + bytes(len(program)%2)
     for shift in (2, 4, 6):
         data = assemble(f"SHIFT{shift}", car_code(shift))
         extras.append((4 + shift // 2, 1, data + bytes(len(data) % 2)))
@@ -895,15 +886,16 @@ def bake():
     game.append("lane_half: .byte " + ",".join(str(2*round(lane_width(z)/4)) for z in range(64)))
     game.append("spin_frames: .word " + ",".join(str(0x9200+i*220) for i in range(5)))
     game.append("dust_frames: .word " + ",".join(str(0x9200+1100+i*30) for i in range(4)))
-    for name, label in (("game_over", "GAME OVER"), ("retry", "DOWN RETRY")):
+    for name, label in (("game_over", "GAME OVER"), ("retry", "DOWN RETRY"),
+                        ("podium", "1ST PLACE"), ("silver", "2ND PLACE"), ("bronze", "3RD PLACE")):
         strip = Image.new("1", (80, 10), 1)
         text(strip, (10-len(label))*4+1, 0, label, 0, 2)
         game.append(name + ": .byte " + ",".join(map(str, b"".join(
             strip.tobytes()[x::10][::-1] for x in range(10)))))
-    game.append("approach:")
-    for drop in range(23):
-        path = [drop+12+round((43-drop)*(i/31)**1.55) for i in range(32)]
-        game.append("    .byte " + ",".join(map(str, path)))
+    game.append("furniture_table:")
+    for t in range(128):
+        kind, size, x, y = furniture(t)
+        game.append(f"    .byte {255-y},{160+x//8},{8*kind+size}")
     game.append("predicted: .byte " + ",".join(["0"]*56))
     for i in range(56):
         if i in (0, 24, 40, 48):
@@ -912,7 +904,18 @@ def bake():
                      "    xchg", "    dad b", "    xchg"])
     game.append("    ret")
     (OUT / "game_data.asm").write_text("\n".join(game) + "\n", encoding="ascii")
+    (OUT / "tunnel.asm").write_text("\n".join(art.tunnel_code()) + "\n", encoding="ascii")
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and "--split" in sys.argv:
+    rom = OUT / "road.rom"
+    data = rom.read_bytes()
+    size = int.from_bytes(data[-2:], "little") - 0x100
+    module = data[0x7f00:-2]
+    if not 0 < size <= 0x7d00 or not 0 < len(module) <= 8192:
+        raise ValueError(f"Resident or race bank overflow: {size}, {len(module)}")
+    (OUT / "EXTA.BIN").write_bytes(module.ljust(8192, b"\0"))
+    rom.write_bytes(data[:size])
+    print(f"Resident {size}/32000; race bank {len(module)}/8192")
+elif __name__ == "__main__":
     bake()

@@ -29,8 +29,7 @@ previous:
             .error "row loop ABI moved"
 .endif
 player:     .byte 255
-traffic:    .word 0
-traffic_pose: .byte 0
+            .byte 0,0,0 ; reserved for the original two-slot ABI
 direction:  .byte 0
 shown_hill: .byte 0
 height_offset: .byte 0
@@ -61,10 +60,10 @@ morph_entry:
 .endif
 turn_age:   .byte 0
 turn_side:  .byte 0
-far_pose:   .byte 0
+            .byte 0
 pass_tick:  .byte 0
 shown_travel: .word 0
-shown_section: .byte 127
+            .byte 0
 shown_blast: .byte 0
 blast:      .byte 0
 sky_shift:  .byte 0
@@ -83,8 +82,8 @@ last_profile: .word 255
 lap_no:     .byte 1
 seconds:    .word 0
 subsecond:  .byte 0
-pace_one:   .word 0
-pace_two:   .word 0
+pace_one:   .word 256
+pace_two:   .word 640
 hud_tick:   .byte 252
 hud_speed:  .byte 255
 hud_lap:    .byte 0
@@ -98,27 +97,40 @@ impact_tick: .byte 0
 offroad:    .byte 0
 velocity:   .byte 0
 fraction:   .byte 0
-odometer:   .word 0
-pass_index: .byte 0
+            .byte 0,0,0
 hazard:     .byte 0
 smoke:      .byte 0
 spin:       .byte 0
 shown_smoke: .byte 0
 shown_spin: .byte 0
-shown_index: .byte 0
+            .byte 0
 shown_hazard: .byte 0
 shown_damage: .byte 0
 hero_x:     .byte 0
 old_dust_x: .byte 0
-consumed:   .byte 255
+consumed:   .byte 0
 hit_column: .byte 0
 front:      .byte 0
 hit_prop:   .byte 0
-last_kind:  .byte 0
             .align 256
-            .loop 21
-                .byte 0
-            .endloop
+countdown:  .byte 150
+race_state: .byte 0
+first_lap:  .byte 1
+second_lap: .byte 1
+rank:       .byte 3
+best:       .byte 255
+lighting:   .byte 0
+flag_pose:  .byte 255
+race_ticks: .word 0
+slow_car:   .word 3072
+fast_car:   .word 2048
+hud_rank:   .byte 0
+hud_best:   .byte 0
+lane_move:  .byte 0
+indicator:  .byte 0
+scene_kind: .byte 0
+result:     .byte 0
+restart:    .byte 0
 lane_offsets:
             .loop 64
                 .byte 96
@@ -133,19 +145,44 @@ start:
             xra a
             out 0x10
             out 0x11
+            ; Keep a pristine image for a full race reset without firmware.
+            mvi a, 0xe3
+            out 0x81
+            lxi h, 0x100
+            lxi d, 0x8100
+            lxi b, resident_end - 0x100
+            call mem_copy
+            xra a
+            out 0x81
+            lxi h, restart_code
+            lxi d, 0x40
+            lxi b, restart_end - restart_code
+            call mem_copy
             ; Save the code overlaid on the boot-only directory/sector RAM.
             lxi h, game
             lxi d, 0x9000
             lxi b, game_end - game
             call mem_copy
             call load_banks
+            call load_extra
             lxi h, panel_file
             call fdd_load
             jc disk_error
+            ; EXTA maps only $8000. Cache the panel in its unused upper
+            ; window so retries need neither the floppy nor its scratch RAM.
+            mvi a, 128
+            out 0x20
+            lxi h, 0x8000
+            lxi d, 0xe000
+            lxi b, 4096
+            call mem_copy
+            xra a
+            out 0x20
             lxi h, 0x9000
             lxi d, game
             lxi b, game_end - game
             call mem_copy
+race_init:
             mvi a, 0xc3
             sta 0x38
             lxi h, irq
@@ -203,6 +240,9 @@ sync:
             lxi b, 0
             jmp project
 road_idle:
+            lda restart
+            ora a
+            jnz 0x40
             ; Passing traffic and collision effects keep running at rest.
 frame:
             lda ticks
@@ -450,11 +490,17 @@ second_disk:
 draw_cars:
             lda direction
             sta next_player
-            call traffic_positions
-            call collision
+            call inverse_depths
+            mvi a, 64
+            out 0x20
+            call simulate
+            call present
+            xra a
+            out 0x20
             call await_band
             call dust_trail
-            jmp decorate
+            call decorate
+            jmp foreground_art
 await_horizon:
 await_band:
             ; Projection is ready. Start VRAM writes behind the lowest
@@ -480,185 +526,16 @@ band_busy:
             shld waits
             jmp await_band
 commit_cars:
-            mvi a, 65
-            sta map_two
-            out 0x11
-            call check_far
-            jc repaint
-            call effects_changed
-            jc repaint
-            lhld next_traffic
-            xchg
-            lhld traffic
-            lda shown_x
-            mov c, a
-            lda offset
-            cmp c
-            jnz repaint
-            lda next_height
-            mov c, a
-            lda height_offset
-            cmp c
-            jnz repaint
-            lda next_player
-            mov c, a
-            lda player
-            cmp c
-            jnz repaint
-            lda next_ceiling
-            mov c, a
-            lda ceiling
-            cmp c
-            jnz moved_car
-            lda next_pose
-            mov c, a
-            lda traffic_pose
-            cmp c
-            jnz moved_car
-            mov a, h
-            cmp d
-            jnz moved_car
-            mov a, l
-            cmp e
-            jnz moved_car
-            lda redraw_far
-            ora a
-            jz cars_done
-moved_car:
-            call intersects
-            jc repaint
-            xchg
-            call intersects
-            jc repaint
-            mvi a, 0
-            sta redraw_player
-            jmp protected
-intersects:
-            lda player_column
-            sui 4
-            mov b, a
-            mov a, h
-            sub b
-            cpi 10
-            jnc separate
-            jmp vertical_intersection
-separate:
-            ora a
-            ret
-repaint:
-            mvi a, 1
-            sta redraw_player
-protected:
-            xra a
-            sta keep_traffic
-            lda next_height
-            sta height_offset
-            lda redraw_far
-            ora a
-            cnz erase_far
-            lhld traffic
-            mov a, h
-            ora a
-            jz new_car
-            call stationary_traffic
-            jc new_car
-            lda traffic_pose
-            ani 31
-            adi 4
-            call sprite
-new_car:
             lda next_ceiling
             sta ceiling
-            lda next_player
-            sta draw_pose
-            mov c, a
-            lda shown_spin
-            ora a
-            jnz erase_player
-            lda spin
-            ora a
-            jnz erase_player
-            lda player
-            cmp c
-            jz same_pose
-erase_player:
-            lda player_column
-            cpi 187
-            jc clear_start
-            dcr a
-clear_start:
-            mov h, a
-            mvi l, 72
-            mvi b, 6
-            mvi a, 22
-            call clear_rect
-draw_traffic:
-            xra a
-            sta map_two
-            out 0x11
-            lda redraw_far
-            ora a
-            cnz draw_far
-            lhld next_traffic
-            shld traffic
-            lda next_pose
-            sta traffic_pose
-            mov d, a
-            lda near_kind
-            mov e, a
-            lda keep_traffic
-            ora a
-            cz draw_visible
-            mvi a, 65
-            sta map_two
-            out 0x11
-            lda redraw_player
-            ora a
-            jz cars_done
-            lda spin
-            ora a
-            jnz draw_spin
-            call draw_player
+            lda next_height
+            sta height_offset
+            jmp composite
 cars_done:
             xra a
             sta map_two
             out 0x11
             ret
-draw_visible:
-            mov a, h
-            ora a
-            rz
-            mov a, d
-            ani 31
-            cpi 5
-            jnc fleet_sprite
-            mov b, a
-            lda ceiling
-            sub l
-            rc
-            rz
-            mov c, a
-            mov a, b
-            cpi 4
-            mov a, c
-            jz medium
-            cpi 6
-            jnc full_traffic
-            adi 10
-            jmp fleet_sprite
-medium:
-            cpi 10
-            jnc full_traffic
-            adi 15
-            jmp fleet_sprite
-full_traffic:
-            mov a, d
-fleet_sprite:
-            jmp map_vehicle
-sprite:
-            call erase_size
-            jnc clear_rect
-            mvi b, 128
 sprite_table:
             add a
             mov c, a
@@ -690,7 +567,17 @@ init:
             mov b, a
             mvi a, 255
             out 3
-            call race_clock
+            lda palette_pending
+            ora a
+            jz palette_ready
+            push b
+            xra a
+            sta palette_pending
+            mvi a, 0x88
+            out 0
+            call set_palette
+            pop b
+palette_ready:
             lda ticks
             inr a
             sta ticks
@@ -736,6 +623,7 @@ advance:
 moved:
             shld travel
             call steering
+            call centrifugal
             jmp done
 straight:
             xra a
@@ -761,6 +649,7 @@ setup:
             shld init + 1
             mvi a, 0x88
             out 0
+set_palette:
             mvi b, 15
             lxi h, palette + 15
 color:
@@ -783,17 +672,8 @@ palette:    .byte 42,217,255,255,15,15,0,0,155,255,255,255,15,15,0,0
 camera:     .byte 0
 offset:     .byte 0
 bend:       .byte 0
-next_traffic: .word 0
-next_far:   .word 0
-far_car:    .word 0
-redraw_far: .byte 0
 heading:    .byte 0
-next_pose:  .byte 0
-near_kind:  .byte 0
-next_far_pose: .byte 0
-far_kind:   .byte 0
 next_player: .byte 0
-redraw_player: .byte 0
 writes:     .word 0
 
 panel_name: .text "PANEL   BIN"
@@ -832,60 +712,6 @@ panel_base:
             jnz panel_base
             inr h
             jnz panel_blue
-            ret
-
-new_lap:
-            push h
-            lxi h, 0
-            shld pace_one
-            shld pace_two
-            shld seconds
-            pop h
-            xra a
-            sta subsecond
-            lda lap_no
-            inr a
-            cpi 100
-            jc lap_ready
-            mvi a, 1
-lap_ready:
-            sta lap_no
-            ret
-
-; Pacers run independently of the local passing-traffic animation.
-race_clock:
-            lda speed
-            ora a
-            rz
-            lhld pace_one
-            mvi a, 90
-            call advance_pace
-            shld pace_one
-            lhld pace_two
-            mvi a, 104
-            call advance_pace
-            shld pace_two
-            lda subsecond
-            inr a
-            cpi 50
-            jc clock_tick
-            lhld seconds
-            inr l
-            jnz clock_ready
-            dcr l
-clock_ready:
-            shld seconds
-            xra a
-clock_tick:
-            sta subsecond
-            ret
-advance_pace:
-            add l
-            mov l, a
-            rnc
-            inr h
-            rnz
-            lxi h, 65535
             ret
 
 load_banks:
@@ -945,6 +771,7 @@ loader_end:
 game:
 .include "game.asm"
 .include "game_data.asm"
+.include "overlay.asm"
 game_end:
 .if game_end > loader_end
     .error "game exceeds the floppy scratch area"
@@ -1013,215 +840,74 @@ hill_read:
             out 0x11
             ret
 
-draw_pose:  .byte 0
-keep_traffic: .byte 0
-player_top: .byte 95
-traffic_column:
-            rrc
-            rrc
-            mov c, a
-            ani 31
-            ori 160
-            mov h, a
-            mov a, c
-            rrc
-            ani 96
+load_extra:
+            mvi b, 0
+extra_file:
+            mov a, b
+            adi 65
+            sta ext_name + 3
+            push b
+            mov a, b
+            call map_art
+            lxi h, ext_params
+            call fdd_load
+            jc disk_error
+            call unmap_art
+            pop b
+            inr b
+            mov a, b
+            cpi 23
+            jnz extra_file
             ret
+ext_name:   .text "EXTA    BIN"
+ext_params: .word ext_name, 0x8000, 8192
+            .byte 0
 
-; Directories share the unused tails of three road pages on disk one.
-; The coupe has its own page on disk two.
-map_vehicle:
-            ani 31
+map_art:
             mov c, a
-            mov a, d
-            ani 96
-            ora c
-            mov c, a
-            mov b, e
-            mov a, e
-            cpi 144
-            jc map_blast
-            cpi 151
-            jz map_blast
-            cpi 224
-            jz map_coupe
-            cpi 144
-            mvi a, 67
-            jz vehicle_page
-            mov a, e
-            cpi 238
-            mvi a, 128
-            jz vehicle_page
-            mvi a, 131
-vehicle_page:
-            sta map_one
-            out 0x10
-            mov a, c
-            call sprite_table
-            xra a
-            sta map_one
-            out 0x10
-            ret
-map_coupe:
-            mvi a, 128
-            jmp map_effect
-map_blast:
-            mvi a, 64
-map_effect:
-            sta map_two
-            out 0x11
-            mov a, c
-            call sprite_table
-            xra a
-            sta map_two
-            out 0x11
-            ret
-
-vertical_intersection:
-            lda player_top
-            cmp l
-            cmc
-            rnz
-            ora a
-            ret
-check_far:
-            mvi a, 1
-            sta redraw_far
-            lhld far_car
-            call near_player
-            rc
-            xchg
-            lhld next_far
-            call near_player
-            rc
-            mov a, h
-            xra d
-            rnz
-            mov a, l
-            xra e
-            rnz
-            lda far_pose
-            mov b, a
-            lda next_far_pose
-            xra b
-            sta redraw_far
-            ret
-near_player:
-            lda player_column
-            sui 3
-            mov b, a
-            mov a, h
-            sub b
-            cpi 10
-            jnc separate
-            jmp vertical_intersection
-erase_far:
-            lhld far_car
-            mov a, h
-            ora a
-            rz
-            lda far_pose
-            ani 31
-            adi 4
-            jmp sprite
-draw_far:
-            lhld next_far
-            shld far_car
-            lda next_far_pose
-            sta far_pose
-            mov d, a
-            lda far_kind
+            rrc
+            rrc
+            ani 7
             mov e, a
-            jmp draw_visible
-; Preserve an unchanged car outside both player footprints, including
-; the extra column cleared during a lateral step.
-stationary_traffic:
-            lda redraw_far
-            ora a
-            rnz
-            xchg
-            lhld next_traffic
-            xchg
-            mov a, h
-            xra d
-            rnz
-            mov a, l
-            xra e
-            rnz
-            lda traffic_pose
-            mov b, a
-            lda next_pose
-            xra b
-            rnz
-            call vertical_intersection
-            jnc keep_car
-            lda player_column
-            sui 5
-            mov b, a
-            mov a, h
-            sub b
-            cpi 12
-            cmc
-            rnc
-keep_car:
-            mvi a, 1
-            sta keep_traffic
-            stc
+            mvi d, 0
+            lxi h, ext_ports
+            dad d
+            mov a, m
+            sta art_on + 1
+            sta art_off + 1
+            mov a, c
+            ani 3
+            ori 64
+art_on:     out 0x20
+            ret
+unmap_art:
+            xra a
+art_off:    out 0x20
             ret
 
-same_pose:
-            lda shown_x
-            mov b, a
-            lda offset
-            sub b
-            jz draw_traffic
-            cpi 1
-            jz slide_left
-            mov a, c
-            cpi 2
-            jz check_right
-            cpi 26
-            jnz erase_player
-check_right:
-            mov a, b
-            cpi 40
-            jz erase_player
-            jmp slide_clear
-slide_left:
-            mov a, c
-            cpi 1
-            jz check_left
-            cpi 25
-            jnz erase_player
-check_left:
-            mov a, b
-            cpi 216
-            jz erase_player
-slide_clear:
-            ; The opaque path covers up to one extra column on each side.
-            lhld next_far
-            call near_player
-            jc erase_player
-            lhld next_traffic
-            lda player_column
-            sui 5
-            mov b, a
-            mov a, h
-            sub b
-            cpi 12
-            jnc slide
-            call vertical_intersection
-            jc erase_player
-slide:
-            mov a, c
-            cpi 3
-            jnc sharp_slide
-            adi 26
-sharp_slide:
-            adi 2
-            sta draw_pose
-            jmp draw_traffic
+restart_code:
+            di
+            lxi sp, 0x8000
+            mvi a, 0xe3
+            out 0x81
+            lxi h, 0x8100
+            lxi d, 0x100
+            lxi b, resident_end - 0x100
+            call mem_copy
+            xra a
+            out 0x81
+            mvi a, 128
+            out 0x20
+            lxi h, 0xe000
+            lxi d, 0x8000
+            lxi b, 4096
+            call mem_copy
+            xra a
+            out 0x20
+            jmp race_init
+restart_end:
 
+draw_pose:  .byte 0
 scene_pending:
             lda phase
             ani 7
@@ -1265,6 +951,59 @@ halve_pan:
             ret
 
 player_column: .byte 173
+; Opaque steering sprites cover the previous footprint on a one-notch
+; move. Keep the masked path when a near object shares the car band.
+try_slide:
+            lda shown_spin
+            mov b, a
+            lda spin
+            ora b
+            rnz
+            lda shown_x
+            mov b, a
+            lda offset
+            sub b
+            jz no_slide
+            cpi 1
+            jz left_slide
+            cpi 255
+            jnz no_slide
+            mov a, b
+            cpi 40
+            jz no_slide
+            mvi c, 2
+            jmp slide_pose
+left_slide:
+            mov a, b
+            cpi 216
+            jz no_slide
+            mvi c, 1
+slide_pose:
+            lda next_player
+            cmp c
+            jz gentle_slide
+            sui 24
+            cmp c
+            jnz no_slide
+            adi 26
+            jmp slide_ready
+gentle_slide:
+            adi 28
+slide_ready:
+            push psw
+            mvi b, 94
+            lxi h, upcoming
+            call near_hero
+            jc blocked_slide
+            pop psw
+            sta draw_pose
+            stc
+            ret
+blocked_slide:
+            pop psw
+no_slide:
+            ora a
+            ret
 draw_player:
             lda offset
             adi 40
@@ -1431,35 +1170,6 @@ clear_prop:
             mvi a, 16
             jmp clear_rect
 
-; Only a car emerging over the crest needs the clipped erase program.
-erase_size:
-            mov b, a
-            sui 5
-            mov c, a
-            mov a, b
-            cpi 9
-            mvi a, 16
-            jz erase_full
-            mvi a, 22
-            jnc erase_full
-            mov a, b
-            cpi 7
-            mvi a, 6
-            jz erase_small
-            mvi a, 10
-erase_small:
-            mov e, a
-            lda ceiling
-            sub l
-            cmp e
-            mov a, b
-            rc
-            mov a, e
-erase_full:
-            mov b, c
-            ora a
-            ret
-
 ; HL points at the bottom row, A = even height, B = columns.
 clear_rect:
             mov d, h
@@ -1486,6 +1196,7 @@ push_page:
             ; column on both planes, including the stack restore.
             mov a, b
             add a
+            adi 3
             sta clear_budget + 1
 clear_window:
             mvi a, 0x80
@@ -1814,7 +1525,28 @@ show_map:
             lda travel + 1
             sta hud_player
             mvi b, 192
-            jmp mark_car
+            call mark_car
+            lda rank
+            mov b, a
+            lda hud_rank
+            cmp b
+            jz update_best
+            mov a, b
+            sta hud_rank
+            lxi d, 0xb222
+            call digit
+update_best:
+            lda best
+            mov b, a
+            lda hud_best
+            cmp b
+            rz
+            mov a, b
+            sta hud_best
+            cpi 255
+            rz
+            lxi d, 0xb830
+            jmp two_digits
 unmark:
             call map_dot
             mov a, m
@@ -2048,3 +1780,8 @@ refresh_write:
 refresh_skip:
             inx h
             jmp refresh_write
+
+resident_end:
+.org 0x8000
+.include "race.asm"
+            .word resident_end
