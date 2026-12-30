@@ -58,13 +58,13 @@ ROAD_DIR := $(if $(filter 1,$(AUDIT)),build/audit,build)
 ROAD_PATH := $(subst /,\,$(ROAD_DIR))
 road: $(ROAD_DIR)/road.fdd
 
-PATCHES := $(foreach n,0 1 2 3 4 5 6 7,$(ROAD_DIR)/PATCH$(n).BIN) $(ROAD_DIR)/DRIVERS.BIN \
+PATCHES := $(foreach n,0 1 2 3 4 5 6 7,$(ROAD_DIR)/PATCH$(n).BIN) $(ROAD_DIR)/DRIVERS.BIN $(ROAD_DIR)/PANEL.BIN \
            $(foreach n,0 1 2 3 4 5 6 7 8 9 10 11,$(ROAD_DIR)/HILL$(n).BIN) \
            $(foreach n,2 4 6,$(ROAD_DIR)/SHIFT$(n).BIN)
-$(ROAD_DIR)/scanlines.asm $(ROAD_DIR)/STORES.BIN $(PATCHES) &: src2/bake.py src/race.py src/skyline.png $(SHEETS) ref/Retro\ Vehicle\ Sprite\ Sheet.png $(ASM) | build
+$(ROAD_DIR)/scanlines.asm $(ROAD_DIR)/game_data.asm $(ROAD_DIR)/STORES.BIN $(PATCHES) &: src2/bake.py src/race.py src/skyline.png $(SHEETS) ref/Retro\ Vehicle\ Sprite\ Sheet.png ref/Retro\ Racing\ Vehicles\ Pixel\ Sprite\ Sheet.png ref/Pixel\ Roadwork\ Sprite\ Sheet.png $(ASM) | build
 	"$(PYTHON)" src2\bake.py $(if $(filter 1,$(AUDIT)),--audit)
 
-$(ROAD_DIR)/road.rom: src2/main.asm $(ROAD_DIR)/scanlines.asm $(ROAD_DIR)/STORES.BIN $(GEL)/os/v6_fdd.asm $(GEL)/os/v6_fdc.asm $(ASM)
+$(ROAD_DIR)/road.rom: src2/main.asm src2/game.asm $(ROAD_DIR)/game_data.asm $(ROAD_DIR)/scanlines.asm $(ROAD_DIR)/STORES.BIN $(GEL)/os/v6_fdd.asm $(GEL)/os/v6_fdc.asm $(ASM)
 	"$(ASM)" src2\main.asm -D AUDIT=$(AUDIT) -I "$(ROAD_PATH)" -I "$(GEL)" -l -o $(ROAD_PATH)\road.rom
 	"$(PYTHON)" -c "from pathlib import Path; assert Path('$(ROAD_DIR)/road.rom').stat().st_size <= 0x7d00, 'Road code overlaps stack'"
 
