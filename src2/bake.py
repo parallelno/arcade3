@@ -9,15 +9,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from PIL import Image, ImageChops, ImageDraw
-from race import ATLAS, PAINT, SRC, coupe, cutout, dust, explosions, roadside, street, text
+from race import ATLAS, PAINT, SRC, coupe, cutout, dust, roadside, street, text
 import art
+import music
 
 AUDIT = "--audit" in sys.argv
 OUT = Path("build/audit" if AUDIT else "build")
 ASM = Path("tools/local/v6asm/target/release/v6asm.exe")
 
 
-MERGE = 81
+MERGE = 84
 
 
 def lanes(distance, z):
@@ -25,10 +26,10 @@ def lanes(distance, z):
 
 
 def lane_width(z):
-    return round((12 + 2*z) * 0.6)
+    return round(7.2 + 1.2*z - 4.2*max(0, 1-z/16))
 
 
-def road_rows(count):
+def road_rows(count, quarter=None, part=4):
     # Two through lanes straddle the projection center. The third lane
     # opens on the right and the fourth on the left, without moving them.
     first = -2 if count == 4 else -1
@@ -42,11 +43,23 @@ def road_rows(count):
                 row = Image.new("L", (512, 1))
                 left = mid + first * pitch
                 right = left + count * pitch
+                if quarter is not None:
+                    step = round((4-part)*pitch/4)
+                    if quarter == 0:
+                        left += step
+                    elif quarter == 1:
+                        left -= step
+                    elif quarter == 2:
+                        right += step
+                    else:
+                        right -= step
                 row.paste(4 if marked else 12, (left-edge, 0, right+edge, 1))
                 row.paste(8, (left, 0, right, 1))
                 if marked:
-                    for i in range(1, count):
-                        x = left + i*pitch - width // 2
+                    for i in range(-1, 2):
+                        x = mid + i*pitch - width // 2
+                        if x <= left or x+width >= right:
+                            continue
                         row.paste(12, (x, 0, x+width, 1))
                 yield row
 
@@ -468,88 +481,27 @@ def scenery():
             yield image
 
 
-def prop_code(first):
-    yield "    .word " + ", ".join(f"prop_{i}" for i in range(first, first+12))
-    for index, image in enumerate(scenery()):
-        if not first <= index < first+12:
-            continue
-        yield f"prop_{index}:"
-        column = 0
-        data = overlay_data(image)
-        for i, value in enumerate(data):
-            if not value:
-                continue
-            x, y = divmod(i, 16)
-            if x >= 3:
-                x += 29
-            if x != column:
-                if x-column <= 2:
-                    for _ in range(x-column):
-                        yield "    inr h"
-                else:
-                    yield "    mov a, h"
-                    yield f"    adi {x-column}"
-                    yield "    mov h, a"
-                column = x
-            if not y:
-                yield "    mov l, d"
-            elif data[i-1]:
-                yield "    inr l"
-            else:
-                yield f"    mvi a, {y}"
-                yield "    add d"
-                yield "    mov l, a"
-            yield f"    mvi m, {value}"
-        yield "    ret"
-
-
 def scene_props(t):
-    # Keep the shoulders clear of the player band and the gantry.
-    if t < 5 or t >= 122 or 65 <= t <= 78:
+    if t < 5 or t >= 122:
         return []
-    drop = round(11 * (1 - math.cos(math.pi * min(t, 96) / 48)))
-    sweep = 64 - abs(2*(t%64)-64)
-    heading = min(60, round(sweep*1.2)) * (1 if t < 64 else -1)
-    bend = -round(heading/6)
-    props = []
-    for side in (-1, 1):
-        if (side < 0) == bool((t//16) % 2):
+    t &= ~1
+    # Birth slots six steps apart leave three byte columns per sprite.
+    route = ((9, 2, 9, None), (8, 11, 10, 8, None), (0, 0, 0, 0),
+             (7, 3, 4, 3), (10, 8, None, 11), (9, 6, 2, 9),
+             (1, 1, 1, 1), (11, 10, 8, None))
+    result = []
+    for age in range(t % 6, 18, 6):
+        born = t-age
+        if born < 5 or born//64 != t//64:
             continue
-        age = (t + (8 if side == 1 else 0)) % 16
-        y = drop + 4 + round(age*(29-drop)/15)
-        z = profile(t)[y]
-        mid = 128 + ((64-z)*heading*4 + bend*z*(65-z)//2)//256
-        n = lanes(8*t, z)
-        outside = 2 if (n == 4 or side == 1 and n == 3) else 1
-        # Leave room for the byte-aligned erase footprints around traffic.
-        clearance = (80 if side == 1 else 56) if y >= 12 else 48
-        x = mid + side*max(clearance, outside*lane_width(z) + 30 + z//4)
-        if side == 1 and heading < 0:
-            x += 40 if y < 12 else 16
-        if side < 0 and n >= 3:
-            x -= 16
-        x = (x-8)//8*8
-        if not 0 <= x <= 232:
+        zone = route[born//16]
+        kind = zone[(born//6) % len(zone)]
+        if kind is None:
             continue
-        kind = (t//16 + (3 if side == 1 else 0)) % 8
-        if kind < 2:
-            kind = int(heading < 0)
-        props.append((kind*3 + age//6, x, 126+y))
-    return props
-
-
-def furniture(t):
-    age = t % 16
-    size = min(5, age*6//16)
-    left = (t//16) % 2
-    column = max(0, 4-age//3)
-    return t//16 % 3, size, (column if left else 29-column)*8, 137+age*3//2
-
-
-def blasts():
-    colors = [3,3,3,3,2,3,1,1,1,1,1,1,1,3,1,2,0]
-    for frame in explosions():
-        yield frame.point(colors + [0]*239)
+        x = 64-8*(age//2)
+        sprite = kind*3+age//6 if kind < 8 else 32+(kind-8)*16+age//3
+        result.append((sprite, x if t < 64 else 232-x, 137+age*4//3))
+    return result
 
 
 def circuit():
@@ -583,8 +535,8 @@ def dashboard():
         pen.line((x, 41, x+5, 41), 2 if x >= 80 else 0)
     text(panel, 41, 10, "DMG", 1, 1)
     text(panel, 110, 19, "POS", 1, 1)
-    for x in (56, 62, 68):
-        pen.rectangle((x, 10, x+3, 14), 0)
+    for x in range(56, 71, 3):
+        pen.rectangle((x, 10, x+1, 14), 0)
     route = list(circuit())
     for width, color in ((9, 1), (7, 3)):
         pen.line(route, color, width=width, joint="curve")
@@ -608,16 +560,20 @@ def instrument_tables():
         yield f"    .byte {x//8}, {62-y}, {mask}"
 
 
+def horizon_drop(t):
+    return round(4 * (1 - math.cos(math.pi * min(t, 96) / 48)))
+
+
 def profile(t):
-    # The horizon cuts into the distant band. Taper the shift to zero
-    # at physical row 40 so the foreground does not need reprojecting.
-    drop = round(11 * (1 - math.cos(math.pi * min(t, 96) / 48)))
-    # A step that shifts the town holds the crest shape constant.
+    # Double the tip just before the skyline descends and just after it
+    # rises. Frames that move the town must keep cached tire depths valid.
+    drop = horizon_drop(t)
+    peak = max(horizon_drop(t-1), drop, horizon_drop(t+1))
     strength = min(t, 96-t) - drop
     depths = []
     for y in range(40):
-        valley = max(0, (28 - abs(t - 100) - abs(20 - y) * 3 // 2) // 4)
-        crest = min(y//2, max(0, (strength*9 - 6*y)//13))
+        valley = max(0, min((y-12)//2, (28 - abs(t + drop - 100) - abs(20 - y) * 3 // 2) // 4))
+        crest = min(y, peak, max(0, (strength-y)*6//13))
         depths.append(-1 if y < drop else y - crest - valley)
     return depths
 
@@ -631,6 +587,9 @@ def profiles(early):
         depths = profile(step)
         previous = profile((step - 1) % 128)
         drop = depths.count(-1)
+        assert depths[drop] == 0 and drop <= 10
+        if drop != previous.count(-1):
+            assert all(a == b or min(a, b) < 0 for a, b in zip(depths, previous))
         record = bytearray(64)
         # Bit 7 selects the slow path for skipped, repeated or remapped
         # samples. Bit 6 draws twice; the low bits address previous[y].
@@ -654,8 +613,8 @@ def profiles(early):
         struct.pack_into("<bBBb", record, 40, -drop, 130-drop, heading & 255, bend)
         record[52] = (4*round(heading/10)) % 256
         record[53] = 1 if t < 5 else 2 if t >= 122 else 0
-        for i, (sprite, x, bottom) in enumerate(scene_props(t)):
-            struct.pack_into("<HH", record, 54+i*4, 2*sprite,
+        for i, (sprite, x, bottom) in enumerate(scene_props(t)[:2]):
+            struct.pack_into("<HH", record, 54+i*4, sprite,
                              (160+x//8)*256 + 255-bottom)
         data.extend(record)
     return data
@@ -663,6 +622,81 @@ def profiles(early):
 
 def depths_at(distance):
     return profile(((distance-4)//8) % 128) + list(range(40, 64))
+
+
+def merge_front(distance):
+    if not MERGE <= distance%256 < MERGE+63:
+        return 0
+    depths = depths_at(distance)
+    rows = [PAINT[max(0, z)] <= distance%256-MERGE for z in depths]
+    assert rows == sorted(rows, reverse=True)
+    return sum(rows) if sum(rows) > depths.count(-1) else 0
+
+
+def row_planes(rows):
+    return [[[rows[z*8+p//2+(p&1)*4].point(
+        lambda v: 255 if v & bit else 0, "1").tobytes() for bit in (8, 4)] for p in range(8)]
+            for z in range(64)]
+
+
+def tapers(road):
+    # At the merge front replace the square lane end with three intermediate
+    # widths. Compile only alignments and paint phases reachable on the route.
+    records = (profiles(True), profiles(False))
+
+    def center(d, z, pan):
+        h, b = struct.unpack_from("bb", records[(d//4)%2], (d//8%128)*64+42)
+        return 128 + 2*(((64-z)*h*4 + pan*4*z + b*z*(65-z)//2)//512)
+
+    for q, n in enumerate((4, 3, 2, 3)):
+        shapes = [row_planes(list(road_rows(n, q, part))) for part in range(1, 4)]
+        shapes.append([road[n, z] for z in range(64)])
+        entries = {}
+        for frame in range(63):
+            distance = q*256+MERGE+frame
+            front = merge_front(distance)
+            if front < 16:
+                continue
+            current = depths_at(distance)
+            for delta in (0, 1, 2):
+                before = distance-delta
+                old = merge_front(before)
+                previous = depths_at(before)
+                begin = max(old-3, 16) if 16 <= old < 64 else old
+                for y in range(begin, front):
+                    z, w = current[y], previous[y]
+                    if z < 0:
+                        continue
+                    part = min(front-y, 4) if y >= 16 and front < 64 else 4
+                    src = (shapes[old-y-1][w] if 16 <= y < old < 64
+                           else road[lanes(before, w), w] if w >= 0 else [[bytes(64)]*2]*8)
+                    mark = (PAINT[w]-before & 8) >> 3
+                    offsets = {(center(distance, z, pan), center(before, w, prev))
+                               for pan in range(-10, 11)
+                               for prev in range(max(-10, pan-1), min(10, pan+1)+1)}
+                    for mid, old_mid in offsets:
+                        pose = (mid & 6) + ((PAINT[z]-distance & 8) >> 3)
+                        changes = entries.setdefault((z, part, pose), set())
+                        for x, *values in transition(shapes[part-1][z], pose, (old_mid-mid)//2, mark, src):
+                            changes.update((x+i, v) for i, v in enumerate(values)
+                                           if 0 <= mid//8+x%96+i-32 < 32)
+        for page in range(4):
+            data = bytearray(1024)
+            pointers = {}
+            for (z, part, pose), changes in sorted(entries.items()):
+                if z//16 != page:
+                    continue
+                seq = tuple(sorted(changes))
+                if seq not in pointers:
+                    pointers[seq] = 0xa000+len(data)
+                    for plane in (0, 1):
+                        for x, v in seq:
+                            if x//96 == plane:
+                                data.extend((96+x, v))
+                        data.append(0)
+                struct.pack_into("<H", data, (z%16)*64+(part-1)*16+pose*2, pointers[seq])
+            assert len(data) <= 16384, (q, page, len(data))
+            yield data
 
 
 def refresh_tables(road):
@@ -728,23 +762,33 @@ def expansion():
         for j, part in enumerate((group[:4], group[4:])):
             compile_page(1+2*i+j, [(im, s) for im in part for s in range(0, 8, 2)], True)
     compile_page(17, [(art.marshal(i), 0) for i in range(8)])
-    for i in range(3):
-        compile_page(18+i, [(art.roadside_model(i, age), 0) for age in range(6)])
-    projection = bytearray()
+    compile_page(18, [(frame, 0) for frame in scenery()])
+    for i in range(2):
+        compile_page(19+i, [(art.roadside_model(2*i+j, age), 0)
+                            for j in range(2) for age in range(6)])
+    lookup = {}
+    offsets = []
     for step in range(128):
         depths = profile(step) + list(range(40, 56))
         drop = depths.count(-1)
-        for gap in range(64):
+        row = bytearray()
+        for gap in range(56):
             y = max((y for y, z in enumerate(depths) if z >= 0 and
                      PAINT[z] <= PAINT[55]-gap), default=0)
-            projection.append(y if y-drop >= 5 else 0)
-    save(21, projection)
-    compile_page(22, [(frame, 0) for frame in (*art.effects(), *blasts())], True)
+            row.append(y if y-drop >= 5 else 0)
+        offsets.append(lookup.setdefault(bytes(row), len(lookup)*56))
+    table = ["inverse_index:"] + [f"    .word inverse_rows + {i}" for i in offsets]
+    table.append("inverse_rows:")
+    table.extend("    .byte "+",".join(map(str, row)) for row in lookup)
+    (OUT / "projection.asm").write_text("\n".join(table)+"\n")
+    compile_page(21, [(frame, 0) for frame in art.effects()], True)
 
 
 def bake():
-    expansion()
     OUT.mkdir(exist_ok=True)
+    expansion()
+    art.lighting(OUT)
+    music.bake(OUT)
     panel = dashboard()
     data = bytearray()
     for bit in (2, 1):
@@ -754,10 +798,13 @@ def bake():
     (OUT / "PANEL.BIN").write_bytes(data)
     road = {}
     for n in (2, 3, 4):
-        rows = list(road_rows(n))
-        for z in range(64):
-            road[n, z] = [[rows[z*8 + p//2 + (p&1)*4].point(
-                lambda v: 255 if v & bit else 0, "1").tobytes() for bit in (8, 4)] for p in range(8)]
+        for z, planes in enumerate(row_planes(list(road_rows(n)))):
+            road[n, z] = planes
+    sizes = []
+    for i, data in enumerate(tapers(road)):
+        (OUT / f"EDGE{chr(65+i)}.BIN").write_bytes(data)
+        sizes.append(len(data))
+    (OUT / "edges.asm").write_text("edge_sizes: .word "+",".join(map(str, sizes))+"\n")
     banks = [[] for _ in range(8)]
     init = ["initial_road:", "    mvi c, 255"]
     pieces = {}
@@ -766,8 +813,9 @@ def bake():
         for plane, pixels in enumerate(planes[0]):
             if not plane:
                 full = [x for x, v in enumerate(pixels[16:48]) if v == 255]
-                init.extend([f"    lxi h, {(128 + full[0]) * 256 + 129 - z}",
-                             f"    call fill_{len(full)}"])
+                if full:
+                    init.extend([f"    lxi h, {(128 + full[0]) * 256 + 129 - z}",
+                                 f"    call fill_{len(full)}"])
             for x, value in enumerate(pixels[16:48]):
                 if value and (plane or value != 255):
                     init.extend([f"    lxi h, {(128 + 96 * plane + x) * 256 + 129 - z}",
@@ -840,7 +888,7 @@ def bake():
         (0, 0x1a00, assemble("CLEAR", list(gate_code(False, clear=True)))),
         (4, 0x1800, assemble("FINISH", list(gate_code(True)))),
         (8, 0x1200, effects_data()),
-        (9, 0x1600, assemble("PROPS", [".org 0xf600", *prop_code(12)])),
+        (9, 0, assemble("BLAST", art.sprites([(im, 0) for im in art.blasts()], True, 0xe000))),
     ):
         bank, window, data = extras[index]
         assert len(data) <= offset, (index, len(data), offset)
@@ -860,7 +908,6 @@ def bake():
     positions = [108 - 2 * round(54 * offset / 40) for offset in range(-40, 41)]
     table.append("player_positions: .byte " + ", ".join(map(str, positions)))
     table.append("prop_table:")
-    table.extend(prop_code(0))
     table.append("read_profile:")
     table.extend(["    di", "    sphl"])
     for field, size in (("destinations", 40), ("next_height", 2), ("heading", 2),
@@ -886,7 +933,7 @@ def bake():
     game.append("lane_half: .byte " + ",".join(str(2*round(lane_width(z)/4)) for z in range(64)))
     game.append("spin_frames: .word " + ",".join(str(0x9200+i*220) for i in range(5)))
     game.append("dust_frames: .word " + ",".join(str(0x9200+1100+i*30) for i in range(4)))
-    for name, label in (("game_over", "GAME OVER"), ("retry", "DOWN RETRY"),
+    for name, label in (("game_over", "GAME OVER"), ("retry", "SPACE PLAY"),
                         ("podium", "1ST PLACE"), ("silver", "2ND PLACE"), ("bronze", "3RD PLACE")):
         strip = Image.new("1", (80, 10), 1)
         text(strip, (10-len(label))*4+1, 0, label, 0, 2)
@@ -894,8 +941,12 @@ def bake():
             strip.tobytes()[x::10][::-1] for x in range(10)))))
     game.append("furniture_table:")
     for t in range(128):
-        kind, size, x, y = furniture(t)
-        game.append(f"    .byte {255-y},{160+x//8},{8*kind+size}")
+        props = scene_props(t)
+        if len(props) == 3:
+            sprite, x, y = props[2]
+            game.append(f"    .byte {255-y},{160+x//8},{sprite}")
+        else:
+            game.append("    .byte 0,0,0")
     game.append("predicted: .byte " + ",".join(["0"]*56))
     for i in range(56):
         if i in (0, 24, 40, 48):
@@ -904,7 +955,6 @@ def bake():
                      "    xchg", "    dad b", "    xchg"])
     game.append("    ret")
     (OUT / "game_data.asm").write_text("\n".join(game) + "\n", encoding="ascii")
-    (OUT / "tunnel.asm").write_text("\n".join(art.tunnel_code()) + "\n", encoding="ascii")
 
 
 if __name__ == "__main__" and "--split" in sys.argv:

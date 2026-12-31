@@ -137,6 +137,9 @@ effect:
             mov c, a
             lda hit_column
             mov h, a
+            lda struck_model
+            cpi 3
+            jz flying_bike
             lda blast
             ora a
             jz debris
@@ -161,6 +164,34 @@ debris:
             mvi a, 9
             sta upcoming+21
             mvi a, 86
+            jmp effect_y
+flying_bike:
+            mov a, c
+            rrc
+            ani 7
+            adi 12
+            sta upcoming+20
+            mvi a, 11
+            sta upcoming+21
+            mov a, c
+            rrc
+            rrc
+            ani 7
+            add h
+            cpi 189
+            jc bike_x
+            mvi a, 188
+bike_x:
+            mov h, a
+            mov a, c
+            cpi 10
+            jc bike_up
+            cma
+            adi 20
+bike_up:
+            add a
+            add a
+            adi 79
             jmp effect_y
 tossed:
             mov a, c
@@ -224,7 +255,7 @@ rival_gap:
             rnc
             mov e, a
             mvi d, 0
-            lxi h, inverse
+            lhld inverse
             dad d
             mov a, m
             ora a
@@ -253,7 +284,7 @@ position_car:
             shld actor_ptr
             mov e, a
             mvi d, 0
-            lxi h, inverse
+            lhld inverse
             dad d
             mov a, m
             ora a
@@ -436,6 +467,8 @@ touches:
             rz
             inx h
             inx h
+            mov a, m
+            sta struck_model
             inx h
             lda hero_x
             sui 24
@@ -475,7 +508,6 @@ leading:
             ret
 
 present:
-            call audio
             call sunlight
             lda race_state
             cpi 2
@@ -537,159 +569,6 @@ count_copy:
             jnz count_copy
             ret
 
-; Channel A is the motor. B plays an original sequenced melody; C
-; shares bass, countdown beeps and the noise generator for tire/impact FX.
-audio:
-            lda pass_tick
-            ani 1
-            rnz
-            lda speed
-            mov b, a
-motor_pitch:
-            cpi 24
-            jc motor_ready
-            sui 24
-            jmp motor_pitch
-motor_ready:
-            add a
-            add a
-            add a
-            cma
-            mov c, a
-            mvi a, 0
-            out 0x15
-            mov a, c
-            out 0x14
-            mvi a, 1
-            out 0x15
-            mvi a, 2
-            out 0x14
-            mvi a, 8
-            out 0x15
-            mov a, b
-            ora a
-            jz silent_motor
-            mvi a, 9
-silent_motor:
-            out 0x14
-            lda pass_tick
-            ani 248
-            rrc
-            rrc
-            mov e, a
-            mvi d, 0
-            lxi h, melody
-            dad d
-            mvi a, 2
-            out 0x15
-            mov a, m
-            out 0x14
-            inx h
-            mvi a, 3
-            out 0x15
-            mov a, m
-            out 0x14
-            mvi a, 9
-            out 0x15
-            lda pass_tick
-            ani 6
-            cpi 6
-            mvi a, 8
-            jnz melody_vol
-            mvi a, 5
-melody_vol:
-            out 0x14
-            lda impact
-            ora a
-            jnz crash_sound
-            lda offroad
-            ora a
-            jnz gravel
-            lda speed
-            cpi 76
-            jc bass
-            lda direction
-            cpi 25
-            jc bass
-            mvi b, 2
-            mvi c, 10
-            jmp noise
-gravel:
-            lda speed
-            ora a
-            jz bass
-            mvi b, 12
-            mvi c, 8
-            jmp noise
-crash_sound:
-            mvi b, 28
-            mvi c, 14
-noise:
-            mvi a, 6
-            out 0x15
-            mov a, b
-            out 0x14
-            mvi a, 28
-            jmp mixer
-bass:
-            lda countdown
-            ora a
-            jz bass_note
-            cpi 150
-            jz bass_note
-            cpi 142
-            jnc beep
-            cpi 101
-            jnc bass_note
-            cpi 92
-            jnc beep
-            cpi 51
-            jnc bass_note
-            cpi 42
-            jc bass_note
-beep:
-            mvi b, 0
-            mvi c, 110
-            jmp tone_c
-bass_note:
-            lda pass_tick
-            rlc
-            rlc
-            ani 3
-            mov e, a
-            lxi h, bass_line
-            dad d
-            mov c, m
-            mvi b, 3
-tone_c:
-            mvi a, 4
-            out 0x15
-            mov a, c
-            out 0x14
-            mvi a, 5
-            out 0x15
-            mov a, b
-            out 0x14
-            mvi c, 8
-            mvi a, 56
-mixer:
-            mov b, a
-            mvi a, 7
-            out 0x15
-            mov a, b
-            out 0x14
-            mvi a, 10
-            out 0x15
-            mov a, c
-            out 0x14
-            ret
-melody:
-            .word 358,284,239,179,213,239,284,239
-            .word 319,268,213,179,159,179,213,268
-            .word 379,319,253,190,169,190,253,319
-            .word 426,358,284,239,213,239,284,213
-bass_line: .byte 188,84,244,134
-
 sunlight:
             lda race_state
             cpi 2
@@ -705,42 +584,19 @@ sunlight:
                 inr l
             .endloop
 time_of_day:
-            lda hill_step
-            sui 66
-            cpi 12
-            mvi a, 3
-            jc set_light
-            lda lap_no
-            dcr a
-            jz set_light
-            cpi 2
-            jz set_light
-            lda hill_step
-            cpi 84
-            mvi a, 1
-            jc set_light
-            inr a
-set_light:
+            lda light_step
             mov b, a
             lda lighting
             cmp b
             rz
-            push b
-            cpi 3
-            cz clear_tunnel
-            pop b
             mov a, b
             sta lighting
-            cpi 3
-            cz draw_tunnel
-            lda lighting
-            add a
-            add a
-            add a
-            add a
-            mov e, a
-            mvi d, 0
-            lxi h, skies
+            mov l, a
+            mvi h, 0
+            .loop 4
+                dad h
+            .endloop
+            lxi d, skies
             dad d
             lxi d, palette
             mvi b, 16
@@ -749,8 +605,5 @@ set_light:
             sta palette_pending
             ret
 skies:
-            .byte 42,217,255,255,15,15,0,0,155,255,255,255,15,15,0,0
-            .byte 26,95,191,191,15,15,0,0,91,191,255,255,15,15,0,0
-            .byte 9,64,255,255,15,15,0,0,73,154,255,255,15,15,0,0
-            .byte 73,0,255,255,15,15,0,0,82,63,255,255,15,15,0,0
-.include "tunnel.asm"
+.include "skies.asm"
+.include "projection.asm"

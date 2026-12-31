@@ -31,8 +31,15 @@ and managed Python. No sibling checkout or video is needed to build.
 ```
 
 Boot `build\road.fdd` in drive A with eight 256 KiB RAM disks enabled.
+The loader sets all colors to black, reads `ref\Loading Screen 256_16_2.png`
+in compiled form and fades it in before loading and starting the menu
+track. The green 55-pixel meter tracks the 66 file reads after the first
+music page. Palette writes during fades run in the upper border. On
+restart, the screen fades to black before the redraw and fades back in
+after the first complete grid frame. The AY channels mute during the
+transition, then resume the menu track at its saved playback position.
 Press **Up** to start the three-second countdown. An eight-frame flag
-marshal waves the field away. Beat both numbered rivals over three laps.
+marshal on the left grass waves the field away. Beat both numbered rivals over three laps.
 Hold **Up** to accelerate, release to coast, **Down** to brake, and
 **Left / Right** to steer the red car while moving. Hold a direction for
 nine ticks to enter the sharper pose. The 40-pixel car moves in 2- or
@@ -51,6 +58,8 @@ moving only the outside edge. The two through lanes keep their width and
 center divider. The third lane opens on the right, the fourth on the
 left, and narrowing reverses that order. The merge front follows a
 divider edge using the same `PAINT` distance at each projected depth.
+From row 16 of the projection, three intermediate widths taper the curb
+at the moving front rather than ending the lane with a square step.
 
 The rivals drive at 168 and 192 km/h. Two streams of ordinary traffic
 drive at 88 and 124 km/h even when the player is parked. Each vehicle
@@ -66,21 +75,26 @@ spilled-oil barrel come from `ref\Pixel Roadwork Sprite Sheet.png`.
 Each contact with traffic or an on-road obstacle lights one **DMG**
 segment. A cone tumbles away and costs 20 km/h. Oil and traffic cut speed
 to a quarter. Hits shake and spin the car, with dust, skid marks, debris
-and persistent rear damage. Traffic hits also trigger
-a four-frame explosion. Effects use interrupt ticks, not distance, so
-they finish even at zero speed. The third hit ends the run. After the
-animation or at the results screen, press **Down** to return to the grid.
+and persistent rear damage. Cars explode in eight frames; a struck
+motorcycle spins through an arc. Effects use interrupt ticks, not distance,
+so they finish even at zero speed. The fifth hit ends the run. After the
+animation or at the results screen, press **Space** to return to the grid.
 Shoulder scenery stays outside the playable collision band.
 
 The checkered START gantry, starter and lights mark the beginning of
 each lap. Pass the FINISH gantry to loop straight into the next lap.
-Direction signs, billboards, cones, tires, flags, fences and barriers
-approach in three sizes. Trees, streetlights and buildings have six
-scales. Daylight gives way to sunset on lap two and then to night.
-Headlights appear at night and inside the illuminated tunnel on each lap.
-AY channel A plays the engine with pitch changes at gear shifts, B plays
-the melody, and C alternates between bass, countdown, gravel, squeal
-and impact sounds. The road shows 42..64 rows below the town.
+One shoulder at a time carries groups of up to three objects: repeated
+turn arrows, roadworks, trees and bushes, or town lights and billboards.
+Each race starts in daylight. Day, sunset, night and dawn each hold for
+at least 20 seconds (1,004 refreshes), with a 16-step transition lasting
+about five seconds between them. The cycle uses race time, not distance,
+so it continues while parked. White highlights shift
+from cool blue at dawn to pink at sunset. Both red and white dim at night.
+
+The v6gel AY register writer is adapted for `ref\menu.ym` during loading,
+countdown and results, and `ref\racing.ym` during play. Channel C mixes
+engine pitch with percussion and switches to tire or impact noise.
+Loading with music has been tested in v6emul, not on a physical FDC.
 
 The fixed 256 x 64 dashboard starts at y=192. `PANEL.BIN` supplies the
 two static overlay planes at boot. The instruments update at most once
@@ -140,22 +154,24 @@ beam checks, so the road can still show a partially updated line.
 
 The gantries use compiled word stores in `HILL0.BIN` and `HILL4.BIN`.
 `HILL8.BIN` holds compact bitmap spin and dust frames.
-At boot, the loader saves the resident game module at `$9000`, uses its
-normal RAM for the floppy directory and sector buffers, then restores
-the module before clearing video memory. No disk reads occur during play.
-Roadside programs are split between resident memory and `HILL9.BIN`. The renderer
+`HILL9.BIN` holds masked explosions. At boot the loader saves the resident
+program on disk 7 page 3, reuses part of RAM for the floppy directory and
+sector buffers, then restores the game module before clearing video memory.
+No floppy reads occur during play or restart. The renderer
 borrows the stack for full sprite erases and changed profile records,
 checking the PIT before disabling interrupts for each burst.
 
 The route repeats every 128 steps (65,536 travel units, 1,024 paint
-phases). Hardware scrolling is disabled: port 3
-returns to 255 after each keyboard read. The horizon moves between
-rows 126 and 148, the player stays at 162..183, and the road always ends
+phases). After keyboard reads, port 3 applies a brief vertical shake to
+the whole screen: ±1 pixel on grass entry, ±2 pixels decaying to ±1 on
+impact. Otherwise it stays at 255. The horizon moves between
+rows 122 and 130, the player stays at 162..183, and the road always ends
 at 189. The renderer changes one crossing row between sky and grass
 and caches the previous road keys by physical screen row. The audit
-counts road stores relative to this grass baseline, excluding sky copies.
-The distant 40 rows skip or repeat projected depths. At the summit the
-first visible depth advances from 0 to 15. The crest shape holds steady
+counts road stores relative to this grass baseline, excluding the separately
+checked skyline and four-row vanishing point. The visible road spans 60..68
+rows and narrows to two pixels. The distant 40 sampled rows skip or repeat
+depths, retaining depth zero even at the summit. The crest shape holds steady
 on steps when the town moves vertically. The valley shifts depths back
 by up to seven samples.
 The nearest 24 rows retain their original depth indices.
@@ -168,37 +184,38 @@ changes of curvature to smooth lateral motion at mid-distance.
 `HILL0.BIN` through `HILL7.BIN` contain sparse refresh lists in
 the `$8000` and `$E000` windows of disk one. Each list maps over
 the opposite plane, leaving its destination directly writable.
-The twelve `HILL` resources total 75,794 bytes on the first two disks.
 Six more disks on ports `$20`, `$21`, `$40`, `$41`, `$80`, `$81`
-provide 23 executable/data pages of 8 KiB each at `$8000..$9FFF`:
+provide 22 executable/data pages of 8 KiB each at `$8000..$9FFF`:
 
 | Files | Contents |
 | --- | --- |
-| `EXTA.BIN` | Race logic, AY, palette changes, countdown, results and tunnel |
+| `EXTA.BIN` | Race logic, shared inverse depth tables, palettes, countdown and results |
 | `EXTB.BIN`..`EXTQ.BIN` | Two masked drawing pages per vehicle or hazard |
 | `EXTR.BIN` | Flag marshal |
-| `EXTS.BIN`..`EXTU.BIN` | Trees, streetlights, buildings |
-| `EXTV.BIN` | 128 hill profiles × 64 distance entries |
-| `EXTW.BIN` | Masked explosions, debris and rotating cones |
+| `EXTS.BIN`..`EXTU.BIN` | Signs, roadworks, trees, streetlights and shrubs |
+| `EXTV.BIN` | Debris, rotating cones and airborne motorcycle |
 
+`EDGEA.BIN`..`EDGEP.BIN` occupy the `$A000..$DFFF` windows of disks
+2..5. Disk 6 uses the same windows for two pages per YM track.
 The last page on disk 7 stores the pristine program for restart. Disk 2
 page 0 caches the dashboard at `$E000`. Release and audit programs use
-29,122 and 31,467 bytes of the 32,000-byte resident budget.
+29,369 and 31,753 bytes of the 32,000-byte resident budget.
 
-At 3 MHz, `road-profile` measured **47.284 fps** over 1,200 refreshes
+At 3 MHz, `road-profile` measured **47.075 fps** over 1,200 refreshes
 with the accelerator held and steering corrections against drift.
-67 refreshes had no completed render; no consecutive scanouts were
-identical. The worst sampled completion interval was 42.6 ms. This is
+72 refreshes had no completed render; no consecutive scanouts were
+identical. The worst sampled completion interval was 39.6 ms. This is
 below the two-disk version's 50.08 fps, on a different drive. To check
 the original no-miss target, run
 `.\.venv\env\Scripts\python.exe src2\test.py --profile --strict`.
 
-`road-test` saves `build\grid.png`, `build\race.png` and `build\crash.png`.
+`road-test` saves `loading.png`, `road.png`, `grid.png`, `bends.png`,
+`race.png` and `crash.png` under `build`.
 It checks all eight disks, road and overlay pixels, dashboard, overtaking,
-lighting, AY output ports, three hits, restart and finishing first.
-The separate instrumented build under `build\audit` compared 1,500
-consecutive road deltas with actual changed bytes: 113.4 stores/frame
-on average, 22..474, no redundant writes. Release omits store counting.
+lighting, music, five hits, motorcycle flight, restart and finishing first.
+The separate instrumented build under `build\audit` compared 1,468
+consecutive road deltas with actual changed bytes: 128.7 stores/frame
+on average, 27..470, no redundant writes. Release omits store counting.
 
 ## Drive
 

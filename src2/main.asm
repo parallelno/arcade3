@@ -145,6 +145,11 @@ start:
             xra a
             out 0x10
             out 0x11
+            mvi a, 0xc3
+            sta 0x38
+            mvi a, 255
+            out 3
+            call border_palette
             ; Keep a pristine image for a full race reset without firmware.
             mvi a, 0xe3
             out 0x81
@@ -158,30 +163,34 @@ start:
             lxi d, 0x40
             lxi b, restart_end - restart_code
             call mem_copy
-            ; Save the code overlaid on the boot-only directory/sector RAM.
-            lxi h, game
-            lxi d, 0x9000
-            lxi b, game_end - game
-            call mem_copy
+            call loading_screen
             call load_banks
             call load_extra
+            call load_edges
             lxi h, panel_file
-            call fdd_load
-            jc disk_error
-            ; EXTA maps only $8000. Cache the panel in its unused upper
-            ; window so retries need neither the floppy nor its scratch RAM.
+            mvi c, 0x20
+            mvi a, 128
+            call load_progress
+            call pause_music
+            call fade_out
+            ; Restore the FDD scratch overlay from the restart image.
+            mvi a, 67
+            out 0x81
+            lxi h, 0x8000 + game
+            lxi d, game
+            lxi b, game_end - game
+            call mem_copy
+            xra a
+            out 0x81
+restore_panel:
             mvi a, 128
             out 0x20
-            lxi h, 0x8000
-            lxi d, 0xe000
+            lxi h, 0xe000
+            lxi d, 0x8000
             lxi b, 4096
             call mem_copy
             xra a
             out 0x20
-            lxi h, 0x9000
-            lxi d, game
-            lxi b, game_end - game
-            call mem_copy
 race_init:
             mvi a, 0xc3
             sta 0x38
@@ -201,14 +210,14 @@ clear:
             lxi d, 0xd800
             mvi h, 0x80
 sky_column:
-            mvi l, 130
+            mvi l, 134
 sky_pixel:
             ldax d
             mov m, a
             inx d
             inr l
             mov a, l
-            cpi 166
+            cpi 170
             jnz sky_pixel
             inr h
             mov a, h
@@ -221,7 +230,7 @@ sky_pixel:
             out 0x10
             mvi h, 0xe0
 blue_column:
-            mvi l, 130
+            mvi l, 134
 blue_pixel:
             mvi m, 255
             inr l
@@ -236,13 +245,15 @@ sync:
             ora a
             jz sync
             call load_profile
+            call decorate
             lxi h, 0
             lxi b, 0
             jmp project
 road_idle:
+            call soundtrack
             lda restart
             ora a
-            jnz 0x40
+            jnz retry_fade
             ; Passing traffic and collision effects keep running at rest.
 frame:
             lda ticks
@@ -298,6 +309,7 @@ step_ready:
             .endloop
             sta paint_phase
             call load_profile
+            call decorate
             xra a
             sta early_pass
             sta late_town
@@ -465,41 +477,20 @@ dispatch:
             ret
 .endif
 
-select_bank:
-            ; Eight rows per $a000..$dfff code page, four pages per disk.
-            mov a, e
-            rrc
-            rrc
-            rrc
-            cpi 4
-            jnc second_disk
-            ori 32
-            out 0x10
-            ret
-second_disk:
-            mov b, a
-            xra a
-            out 0x10
-            mov a, b
-            xri 36
-            out 0x11
-            ret
-
 ; Map only $8000..$9fff for the car routines. The road remains on display
 ; while ordinary writes reach the two now-unmapped overlay planes.
 draw_cars:
             lda direction
             sta next_player
-            call inverse_depths
             mvi a, 64
             out 0x20
+            call inverse_depths
             call simulate
             call present
             xra a
             out 0x20
             call await_band
             call dust_trail
-            call decorate
             jmp foreground_art
 await_horizon:
 await_band:
@@ -565,8 +556,11 @@ init:
             in 2
             cma
             mov b, a
-            mvi a, 255
-            out 3
+            push b
+            push d
+            call reveal_grid
+            pop d
+            pop b
             lda palette_pending
             ora a
             jz palette_ready
@@ -632,11 +626,31 @@ straight:
             sta direction
             sta turn_side
 done:
+            ; Port 3 also selects keyboard rows. Set scroll after the last read.
+            lda shake_ticks
+            ora a
+            jz steady
+            dcr a
+            sta shake_ticks
+            mov c, a
+            mvi b, 0
+            lxi h, shake_scroll
+            dad b
+            mov a, m
+            jmp scroll_ready
+steady:
+            mvi a, 255
+scroll_ready:
+            out 3
             pop h
             pop b
             pop psw
             ei
             ret
+
+shake_ticks: .byte 0
+; Read backwards: a grass entry uses just the last four ticks of an impact.
+shake_scroll: .byte 255,254,0,254,0,253,1,253
 
 setup:
             mvi a, 0xb4
@@ -668,7 +682,7 @@ color:
 initialized:
             ret
 
-palette:    .byte 42,217,255,255,15,15,0,0,155,255,255,255,15,15,0,0
+palette:    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 camera:     .byte 0
 offset:     .byte 0
 bend:       .byte 0
@@ -677,7 +691,7 @@ next_player: .byte 0
 writes:     .word 0
 
 panel_name: .text "PANEL   BIN"
-panel_file: .word panel_name, 0x8000, 4096
+panel_file: .word panel_name, 0xe000, 4096
             .byte 0
 load_panel:
             lxi h, 0x8000
@@ -720,9 +734,18 @@ load_banks:
 load_next:
             push h
             push d
-            call select_bank
-            call fdd_load
-            jc disk_error
+            mov a, e
+            rrc
+            rrc
+            rrc
+            mvi c, 0x10
+            cpi 4
+            jc patch_port
+            inr c
+patch_port:
+            ani 3
+            ori 32
+            call load_progress
             pop d
             pop h
             lxi b, load_1 - load_0
@@ -732,13 +755,10 @@ load_next:
             mov e, a
             cpi 64
             jnz load_next
-            xra a
-            out 0x11
             mvi a, 65
-            out 0x11
+            mvi c, 0x11
             lxi h, drivers_load
-            call fdd_load
-            jc disk_error
+            call load_progress
             jmp load_hills
 disk_error:
             mvi a, 0x88
@@ -747,10 +767,11 @@ disk_error:
             out 12
             jmp disk_error
 
-; During boot the loader destination is already mapped by select_bank.
+; The first music sector supplies 93 frames before the first loading IRQ.
 RAM_DISK_M_8F = 0xe0
 .macro CALL_RAM_DISK_FUNC_BANK(func)
             call func
+            ei
 .endmacro
 mem_copy:
             mov a, m
@@ -807,28 +828,19 @@ load_hills:
             lxi h, hill_load_0
             mvi b, 15
 hill_file:
-            xra a
-            out 0x11
-            out 0x10
             push b
             push h
             lxi d, 7
             dad d
-            mov c, m
+            mov b, m
             inx h
             mov a, m
-            ora a
-            mov a, c
-            jnz hill_disk_two
-            out 0x10
-            jmp hill_read
-hill_disk_two:
-            out 0x11
-hill_read:
+            adi 0x10
+            mov c, a
+            mov a, b
             pop h
             push h
-            call fdd_load
-            jc disk_error
+            call load_progress
             pop h
             pop b
             lxi d, hill_load_1 - hill_load_0
@@ -848,15 +860,14 @@ extra_file:
             sta ext_name + 3
             push b
             mov a, b
-            call map_art
+            call art_mapping
+            mov c, b
             lxi h, ext_params
-            call fdd_load
-            jc disk_error
-            call unmap_art
+            call load_progress
             pop b
             inr b
             mov a, b
-            cpi 23
+            cpi 22
             jnz extra_file
             ret
 ext_name:   .text "EXTA    BIN"
@@ -864,6 +875,15 @@ ext_params: .word ext_name, 0x8000, 8192
             .byte 0
 
 map_art:
+            call art_mapping
+            mov c, a
+            mov a, b
+            sta art_on + 1
+            sta art_off + 1
+            mov a, c
+art_on:     out 0x20
+            ret
+art_mapping:
             mov c, a
             rrc
             rrc
@@ -872,13 +892,10 @@ map_art:
             mvi d, 0
             lxi h, ext_ports
             dad d
-            mov a, m
-            sta art_on + 1
-            sta art_off + 1
+            mov b, m
             mov a, c
             ani 3
             ori 64
-art_on:     out 0x20
             ret
 unmap_art:
             xra a
@@ -896,15 +913,7 @@ restart_code:
             call mem_copy
             xra a
             out 0x81
-            mvi a, 128
-            out 0x20
-            lxi h, 0xe000
-            lxi d, 0x8000
-            lxi b, 4096
-            call mem_copy
-            xra a
-            out 0x20
-            jmp race_init
+            jmp restore_panel
 restart_end:
 
 draw_pose:  .byte 0
@@ -1093,7 +1102,7 @@ profile_done:
             lda sky_shift
             xra b
             sta sky_dirty
-            ret
+            jmp road_tip
 
 decorate:
             lda scene_step
@@ -1111,18 +1120,25 @@ scene_due:
             rz
             mov a, b
             sta scene_step
+            ani 1
+            jz refresh_props
+            lda gate
+            mov b, a
+            lda next_gate
+            cmp b
+            rz
+refresh_props:
             lhld old_left
             call clear_prop
             lhld old_right
+            call clear_prop
+            lhld old_furniture
             call clear_prop
             lda next_gate
             mov b, a
             lda gate
             cmp b
             cnz draw_gate
-            mvi a, 128
-            sta map_two
-            out 0x11
             lhld left_pos
             shld old_left
             xchg
@@ -1133,10 +1149,7 @@ scene_due:
             xchg
             lhld right_art
             call draw_prop
-            xra a
-            sta map_two
-            out 0x11
-            ret
+            jmp road_furniture
 
 draw_gate:
             mov a, b
@@ -1166,9 +1179,7 @@ clear_prop:
             mov a, h
             ora a
             rz
-            mvi b, 3
-            mvi a, 16
-            jmp clear_rect
+            jmp erase_furniture
 
 ; HL points at the bottom row, A = even height, B = columns.
 clear_rect:
@@ -1232,25 +1243,6 @@ restore_sp:
             lxi sp, 0
             ei
             ret
-draw_prop:
-            mov a, d
-            ora a
-            rz
-            lxi b, prop_table
-            mov a, l
-            cpi 24
-            jc prop_local
-            lxi b, 0xf600 - 24
-prop_local:
-            dad b
-            mov c, m
-            inx h
-            mov b, m
-            push b
-            mov h, d
-            mov d, e
-            ret
-
 ; Two pre-shifted town strips provide four-pixel horizontal steps.
 sky_dirty:  .byte 0
 panorama:
@@ -1292,6 +1284,7 @@ panorama:
 sky_due:
             lda next_ceiling
             sta town_bottom
+            adi 4
             mov c, a
             xra a
             sta sky_dirty
@@ -1455,8 +1448,22 @@ horizon_ready:
             stax d
             mvi h, 128
             call horizon_plane
+            mov a, l
+            adi 4
+            mov l, a
+            xra a
             mvi h, 224
 set_sky:
+            ora a
+            jz sky_crossing
+            xra a
+            call horizon_plane
+            mov a, l
+            adi 4
+            mov l, a
+            mvi h, 224
+            mvi a, 255
+sky_crossing:
             call horizon_plane
             jmp panorama
 horizon_plane:
@@ -1679,6 +1686,9 @@ digit:
 ; Each sparse list maps over the opposite plane, leaving its target visible.
 morph:
             mov d, a
+            mov a, b
+            ani 7
+            jnz taper_morph
             mvi a, 150
             sub l
             mov e, a
@@ -1781,6 +1791,206 @@ refresh_skip:
             inx h
             jmp refresh_write
 
+.include "music.asm"
+.include "loading.asm"
+
+; The four rows below the town narrow to two pixels, beyond paint depth 0.
+tip_position: .word 0
+road_tip:
+            lda heading
+            adi 124
+            ani 254
+            mov d, a
+            lda next_ceiling
+            mov e, a
+            lhld tip_position
+            mov a, h
+            cmp d
+            jnz tip_changed
+            mov a, l
+            cmp e
+            rz
+tip_changed:
+            mov a, l
+            ora a
+            jz tip_draw
+            call tip_column
+            xra a
+            .loop 4
+                mov m, a
+                inr h
+                mov m, a
+                dcr h
+                inr l
+            .endloop
+tip_draw:
+            lda town_bottom
+            cmp e
+            jz tip_ready
+            mov l, e
+            jnc tip_crossing
+            adi 4
+            mov l, a
+tip_crossing:
+            mvi h, 128
+            xra a
+            call horizon_plane
+tip_ready:
+            xchg
+            shld tip_position
+            mov a, h
+            ani 6
+            add a
+            add a
+            mov e, a
+            mvi d, 0
+            call tip_column
+            xchg
+            lxi b, tip_masks
+            dad b
+            .loop 4
+                mov a, m
+                stax d
+                inx h
+                inr d
+                mov a, m
+                stax d
+                inx h
+                dcr d
+                inr e
+            .endloop
+            ret
+tip_column:
+            mov a, h
+            rrc
+            rrc
+            rrc
+            ani 31
+            ori 128
+            mov h, a
+            ret
+tip_masks:
+            .byte 255,0,126,0,60,0,24,0
+            .byte 63,192,31,128,15,0,6,0
+            .byte 15,240,7,224,3,192,1,128
+            .byte 3,252,1,248,0,240,0,96
+
+actors_visible:
+            lxi h, upcoming+1
+            mov a, m
+            lxi d, 6
+            .loop 7
+                dad d
+                ora m
+            .endloop
+            ret
+
+; The low three layout bits temporarily select an intermediate shoulder
+; width. Invalidate the old row key to bypass the straight-road fast path.
+taper_bank:
+            push h
+            lda shown_travel + 1
+            rlc
+            rlc
+            ani 3
+            mov e, a
+            mvi d, 0
+            lxi h, ext_ports
+            dad d
+            mov a, m
+            sta edge_on+1
+            sta edge_off+1
+            pop h
+taper_rows:
+            mov a, l
+            cpi 37
+            mvi a, 4
+            jc taper_width
+            lda front
+            cpi 64
+            mvi a, 4
+            jnc taper_width
+            mov a, c
+            cpi 4
+            jc taper_width
+            mvi a, 4
+taper_width:
+            add b
+            mov m, a
+            dcr h
+            mvi m, 0
+            inr h
+            inr l
+            dcr c
+            jnz taper_rows
+            ret
+
+taper_morph:
+            dcr a
+            rlc
+            rlc
+            rlc
+            rlc
+            mov b, a
+            mov a, m
+            ani 224
+            mov m, a
+            mvi a, 150
+            sub l
+            mov e, a
+            lda map_one
+            mov h, a
+            lda map_two
+            mov l, a
+            push h
+            xra a
+            out 0x10
+            out 0x11
+            mov a, c
+            rrc
+            rrc
+            rrc
+            rrc
+            ani 3
+            ori 32
+edge_on:    out 0x20
+            mov a, c
+            rrc
+            rrc
+            ani 3
+            ori 160
+            mov h, a
+            mov a, c
+            rrc
+            rrc
+            ani 192
+            ora b
+            mov l, a
+            mov a, d
+            ani 7
+            add a
+            ora l
+            mov l, a
+            mov a, d
+            rrc
+            rrc
+            rrc
+            ani 31
+            mov d, a
+            mov c, e
+            mvi e, 128
+            call refresh_plane
+            inx h
+            mvi e, 224
+            call refresh_write
+            xra a
+edge_off:   out 0x20
+            pop h
+            mov a, h
+            out 0x10
+            mov a, l
+            out 0x11
+            ret
 resident_end:
 .org 0x8000
 .include "race.asm"

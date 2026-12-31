@@ -17,13 +17,27 @@ update_lanes:
             mov c, a
             lda front
             cmp c
-            rz
+            jz stationary_front
             jc advance_front
             xra a
             sta front
             cmp c
             rz
+            jmp advance_front
+stationary_front:
+            cpi 17
+            rc
+            cpi 64
+            rnc
 advance_front:
+            cpi 16
+            jc front_start
+            cpi 19
+            jnc slide_taper
+            mvi a, 19
+slide_taper:
+            sui 3
+front_start:
             mov e, a
             mov a, c
             sta front
@@ -44,6 +58,12 @@ new_layout:
             mov b, a
             add a
             add b
+            mov b, a
+            lda front
+            cpi 16
+            mov a, b
+            jc change_row
+            jmp taper_bank
 change_row:
             mov m, a
             dcr h
@@ -78,6 +98,13 @@ race_done:
             lda impact
             ora a
             jnz stopped
+            mvi a, 127
+            out 3
+            in 2
+            cma
+            mov b, a
+            mvi a, 255
+            out 3
             mov a, b
             ani 128
             jz stopped
@@ -85,7 +112,25 @@ race_done:
 stopped:
             stc
             ret
+light_delay: .word 1004
+light_step: .byte 0
 racing:
+            ; 1004 ticks exceed 20 s at 50.08 Hz. Interpolate in 16 steps.
+            lhld light_delay
+            dcx h
+            mov a, h
+            ora l
+            jnz light_wait
+            lda light_step
+            inr a
+            ani 63
+            sta light_step
+            ani 15
+            lxi h, 1004
+            jz light_wait
+            lxi h, 16
+light_wait:
+            shld light_delay
             lhld race_ticks
             inx h
             shld race_ticks
@@ -426,18 +471,28 @@ verge_center:
             jm check_right_edge
 check_left_edge:
             lda lane_offsets + 55
+            ani 224
             cpi 192
             jz on_road
             mov a, b
             jmp verge
 check_right_edge:
             lda lane_offsets + 55
-            ora a
+            ani 224
             jnz on_road
             sub b
 verge:
             cpi 60
             jc on_road
+            lda offroad
+            ora a
+            rnz
+            lda shake_ticks
+            cpi 4
+            jnc grass_entry
+            mvi a, 4
+            sta shake_ticks
+grass_entry:
             mvi a, 1
             jmp ground_ready
 on_road:
@@ -558,6 +613,8 @@ check_contact:
             jmp contacts
 hit:
             sta impact
+            mvi a, 8
+            sta shake_ticks
             mov a, h
             sta hit_column
             lda ticks
@@ -565,7 +622,7 @@ hit:
             lda damage
             inr a
             sta damage
-            cpi 3
+            cpi 5
             jnz penalty
             mvi a, 4
             sta race_state
@@ -614,8 +671,7 @@ spinning:
             cpi 16
             rnc
             rrc
-            rrc
-            ani 3
+            ani 7
             inr a
             sta blast
             ret
@@ -778,7 +834,7 @@ damage_panel:
                 inr l
             .endloop
             mov a, c
-            cpi 3
+            cpi 5
             jz message
             ora a
             rnz
@@ -811,4 +867,4 @@ banner_col:
             dcr b
             jnz banner_col
             ret
-damage_pixels: .byte 12,48,252,48,255,240,255,255
+damage_pixels: .byte 36,147,228,147,252,147,255,147,255,243,255,255

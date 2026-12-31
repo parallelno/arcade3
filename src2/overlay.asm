@@ -4,10 +4,8 @@ distance_phase: .byte 0
 actor_ptr: .word 0
 old_count: .byte 0
 stay_right: .byte 0
-inverse:
-            .loop 64
-                .byte 0
-            .endloop
+struck_model: .byte 0
+inverse:    .word 0
 inverse_depths:
             lda phase
             ani 4
@@ -20,21 +18,16 @@ late_profile:
             cmp m
             rz
             mov m, a
-            mov l, a
-            mvi h, 0
-            .loop 6
-                dad h
-            .endloop
-            mov a, h
-            ori 128
-            mov h, a
-            mvi a, 65
-            out 0x81
-            lxi d, inverse
-            mvi b, 56
-            call copy_bytes
-            xra a
-            out 0x81
+            add a
+            mov e, a
+            mvi d, 0
+            lxi h, inverse_index
+            dad d
+            mov e, m
+            inx h
+            mov d, m
+            xchg
+            shld inverse
             ret
 copy_bytes:
             mov a, m
@@ -56,8 +49,6 @@ displayed:
 second_hit: .byte 0
 actor_heights: .byte 6,8,10,12,16,18,22
 actor_widths: .byte 2,3,3,4,4,5,5
-head_column: .byte 0
-light_mode: .byte 0
 refresh_hero: .byte 0
 
 composite:
@@ -84,11 +75,8 @@ composite:
             lda shown_damage
             cmp b
             jnz hero_changed
-            lda lighting
-            mov b, a
-            lda light_mode
-            cmp b
-            jnz hero_changed
+            call actors_visible
+            rz
             lxi h, upcoming
             lxi d, displayed
             mvi b, 24
@@ -102,12 +90,7 @@ compare_actor:
             jnz compare_actor
             ret
 check_overlap:
-            lda light_mode
-            cpi 2
             mvi b, 94
-            jc test_boxes
-            mvi b, 104
-test_boxes:
             lxi h, displayed
             call near_hero
             jc refresh_both
@@ -126,9 +109,15 @@ test_box:
             inx h
             cmp b
             jnc next_box
+            ; Include the extra column swept by an opaque steering pose.
+            lda player_column
+            sui 6
+            mov e, a
             mov a, m
-            ora a
-            jnz intersects
+            sub e
+            mvi e, 5
+            cpi 13
+            jc intersects
 next_box:
             dad d
             dcr c
@@ -154,13 +143,8 @@ hero_clear:
             mvi a, 22
             call clear_rect
 objects_changed:
-            lda refresh_hero
-            ora a
-            jz erase_objects
-            lda head_column
-            ora a
-            cnz clear_beam
-erase_objects:
+            call actors_visible
+            jz paint_hero
             lxi h, displayed
             call erase_actor
             lxi h, displayed+6
@@ -169,18 +153,18 @@ erase_objects:
             call erase_actor
             lxi h, displayed+18
             call erase_actor
-            lxi h, upcoming
-            lxi d, displayed
-            mvi b, 24
-            call copy_bytes
-            lda refresh_hero
-            ora a
-            jz paint_objects
-            lda lighting
-            sta light_mode
-            cpi 2
-            cnc headlights
-paint_objects:
+.macro COMMIT_ACTOR(pos)
+            lhld upcoming + pos
+            shld displayed + pos
+            lhld upcoming + pos + 2
+            shld displayed + pos + 2
+            lhld upcoming + pos + 4
+            shld displayed + pos + 4
+.endmacro
+            COMMIT_ACTOR(0)
+            COMMIT_ACTOR(6)
+            COMMIT_ACTOR(12)
+            COMMIT_ACTOR(18)
             lda displayed
             mov b, a
             lda displayed+6
@@ -239,53 +223,6 @@ paint_hero:
             ori 60
             mov m, a
             ret
-clear_beam:
-            mov h, a
-            mvi l, 94
-            mvi b, 5
-            mvi a, 10
-            call clear_rect
-            xra a
-            sta head_column
-            ret
-headlights:
-            lda hero_x
-            sui 16
-            rrc
-            rrc
-            rrc
-            ani 31
-            ori 160
-            sta head_column
-            adi 32
-            mov h, a
-            mvi b, 2
-beam:
-            mvi l, 94
-            mvi m, 24
-            inr l
-            mvi m, 60
-            inr l
-            mvi m, 20
-            inr l
-            mvi m, 40
-            inr l
-            mvi m, 84
-            inr l
-            mvi m, 42
-            inr l
-            .loop 2
-                mvi m, 85
-                inr l
-                mvi m, 170
-                inr l
-            .endloop
-            mov a, h
-            adi 4
-            mov h, a
-            dcr b
-            jnz beam
-            ret
 
 actor_read:
             mov e, m
@@ -308,7 +245,7 @@ erase_actor:
             mvi b, 5
             cpi 10
             mvi a, 22
-            jc clear_rect
+            jnz clear_rect
             mvi a, 16
             mvi b, 3
             jmp clear_rect
@@ -368,11 +305,16 @@ body_page:
             mov a, b
             jmp dispatch_art
 draw_blast:
+            mvi a, 128
+            sta map_two
+            out 0x11
+            xchg
             mov a, c
-            adi 12
-            mov c, a
+            mvi b, 224
+            call sprite_table
+            jmp cars_done
 draw_effect:
-            mvi a, 22
+            mvi a, 21
 dispatch_art:
             push d
             push b
@@ -402,39 +344,18 @@ foreground_art:
             call erase_marshal
             lda flag_pose
             mov c, a
-            lxi d, 0xa582
+            lxi d, 0xa24f
             mvi a, 17
             jmp dispatch_art
 clear_marshal:
             lda flag_pose
             cpi 255
-            jz road_furniture
+            rz
             mvi a, 255
             sta flag_pose
-            call erase_marshal
+            jmp erase_marshal
 road_furniture:
             lda hill_step
-            mov b, a
-            lda furniture_step
-            cmp b
-            rz
-            mov a, b
-            sta furniture_step
-            lhld old_furniture
-            mov a, h
-            ora a
-            cnz erase_furniture
-            lxi h, 0
-            shld old_furniture
-            lda hill_step
-            cpi 6
-            rc
-            cpi 121
-            rnc
-            sui 65
-            cpi 14
-            rc
-            adi 65
             mov e, a
             mvi d, 0
             lxi h, furniture_table
@@ -445,34 +366,51 @@ road_furniture:
             inx h
             mov d, m
             inx h
-            mov a, m
-            mov b, a
-            ani 7
-            mov c, a
-            mov a, b
-            rrc
-            rrc
-            rrc
-            ani 3
-            adi 18
-            sta scene_kind
+            mov l, m
             xchg
             shld old_furniture
             xchg
+draw_prop:
+            mov a, d
+            ora a
+            rz
+            mov c, l
+            mvi a, 18
+            mov b, a
+            mov a, l
+            cpi 32
+            mov a, b
+            jc dispatch_art
+            inr b
+            mov a, l
+            cpi 64
+            jc tree_page
+            inr b
+tree_page:
+            ani 31
+            cpi 16
+            jc tree_pose
+            sui 10
+tree_pose:
+            mov c, a
+            mov a, b
             jmp dispatch_art
 erase_marshal:
-            lxi h, 0xa582
+            lxi h, 0xa24f
             mvi b, 4
             mvi a, 20
             call clear_rect
-            lxi h, 0xa596
+            lxi h, 0xa263
             mvi b, 4
             mvi a, 20
             jmp clear_rect
 erase_furniture:
-            push h
-            mvi b, 3
+            mov a, l
+            cpi 107
             mvi a, 16
+            mvi b, 3
+            jnc clear_rect
+            push h
             call clear_rect
             pop h
             mov a, l
@@ -482,4 +420,3 @@ erase_furniture:
             mvi a, 16
             jmp clear_rect
 old_furniture: .word 0
-furniture_step: .byte 255

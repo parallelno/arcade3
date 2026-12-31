@@ -11,7 +11,7 @@ from pathlib import Path
 
 import msgpack
 from PIL import Image, ImageChops
-from bake import (art, blasts, cars, circuit, dashboard, furniture, hazards, race_gate, road_rows, scene_props,
+from bake import (art, cars, circuit, dashboard, hazards, race_gate, road_rows, scene_props,
                   scenery, skyline, spins, vehicles)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -40,6 +40,7 @@ def profile(request, control, state, screen):
     prop_table, unpack = map(address, ("prop_table", "read_profile"))
     erase = address("clear_rect")
     game, drive, actors = map(address, ("update_lanes", "drive_clock", "town_slot"))
+    music, tip, visible, taper = map(address, ("music_menu", "road_tip", "actors_visible", "taper_bank"))
     rng = random.Random(8080)
     samples = waiting = polling = elapsed = last = 0
     start = previous = state()[0]
@@ -50,6 +51,7 @@ def profile(request, control, state, screen):
     pass_gaps = []
     drivers = interrupts = road = stores = hills = 0
     scenery_samples = skyline_samples = hud_samples = 0
+    audio_samples = taper_samples = 0
     hill_cost = []
     old_height = request(93, addr=0x15b, len=1)["data"][0]
     repeated = missed = 0
@@ -72,16 +74,18 @@ def profile(request, control, state, screen):
                 disk1, disk2 = request(93, addr=0x163, len=2)["data"]
                 banked_art = disk1 in (64, 66) if pc < 0xa000 else disk2 == 128
             drivers += (cars <= pc < wait or commit <= pc < irq or car_helpers <= pc < prepare
-                        or actors <= pc < 0x2000
+                        or actors <= pc < 0x2000 or visible <= pc < taper
                         or erase <= pc < town or (not banked_art and (0x8000 <= pc < 0xa000 or pc >= 0xe000)))
             interrupts += irq <= pc < game or pc < 0x100 or turning <= pc < car_helpers or drive <= pc < actors
             road += 0xa000 <= pc < 0xe000
             stores += 0x2000 <= pc < prop_table
-            hills += unpack <= pc < turning or prepare <= pc < decor or lanes <= pc < 0x8000 or game <= pc < drive
+            hills += unpack <= pc < turning or prepare <= pc < decor or lanes <= pc < music or game <= pc < drive
+            audio_samples += music <= pc < tip
+            taper_samples += taper <= pc < 0x8000
             scenery_samples += banked_art or prop_table <= pc < unpack or decor <= pc < erase
-            skyline_samples += town <= pc < panel
+            skyline_samples += town <= pc < panel or tip <= pc < visible
             hud_samples += panel <= pc < lanes
-            if began is None and (0x2000 <= pc < prop_table or morph <= pc < 0x8000
+            if began is None and (0x2000 <= pc < prop_table or morph <= pc < music
                                   or 0xa000 <= pc < 0xe000):
                 began = elapsed
                 if last_pass is not None:
@@ -114,7 +118,8 @@ def profile(request, control, state, screen):
     print(f"Road banks {road / samples:.1%}, stores {stores / samples:.1%}, "
           f"hill helpers {hills / samples:.1%}, cars/crest {drivers / samples:.1%}, IRQ {interrupts / samples:.1%}")
     print(f"Gates and props {scenery_samples / samples:.1%}, town {skyline_samples / samples:.1%}, "
-          f"instruments {hud_samples / samples:.1%}")
+          f"instruments {hud_samples / samples:.1%}, sound {audio_samples / samples:.1%}, "
+          f"taper dispatch {taper_samples / samples:.1%}")
     print(f"{len(hill_cost)} height changes: average completion gap {sum(hill_cost)/len(hill_cost):.0f}, "
           f"worst {max(hill_cost)} cycles")
     print(f"Sampled VRAM pass: longest {max(active)} cycles, "
@@ -152,10 +157,10 @@ def check(sock, stream):
 
     held = 0
 
-    def control():
+    def control(target=0):
         nonlocal held
         velocity, fraction = struct.unpack("bB", memory(0x1ea, 2))
-        aim = 8*state()[2]+fraction+velocity*(abs(velocity)-1)//2
+        aim = 8*(state()[2]-target)+fraction+velocity*(abs(velocity)-1)//2
         direction = RIGHT if aim > 7 else LEFT if aim < 0 else 0
         if direction != held:
             if held:
@@ -182,17 +187,23 @@ def check(sock, stream):
         if y >= 40:
             return y
         t = (t - (phase % 8 < 4)) % 128
-        dip = max(0, (min(t - 72, 128 - t) - 3 * abs(y - 20) // 2) // 4)
-        ridge = max(0, min(y//2, (9*(min(t, 96-t)+hill(t))-6*y)//13))
+        clock = t - hill(t)
+        dip = max(0, min((y-12)//2, (min(clock - 72, 128 - clock) - 3 * abs(y - 20) // 2) // 4))
+        peak = -min(hill(t-1), hill(t), hill(t+1))
+        ridge = max(0, min(y, peak, (min(t, 96-t)+hill(t)-y)*6//13))
         return y - ridge - dip
 
     def projected(offset, bend, phase, t):
-        for y in range(-hill((t - (phase%8 < 4)) % 128), 64):
+        distance = t*8 + phase%8
+        start_y = -hill((t - (phase%8 < 4)) % 128)
+        front = next((y for y in range(start_y, 64)
+                      if PAINT[road_depth(y, t, phase)] > phase-84), 64)
+        for y in range(start_y, 64):
             z = road_depth(y, t, phase)
             mid = center(z, offset, bend, t, phase)
-            distance = t*8 + phase%8
-            count = (4, 3, 2, 3)[((distance-81-PAINT[z])//256) % 4]
-            row = rows[count][z * 8 + (((PAINT[z] - phase) & 8) >> 1) + ((mid & 6) >> 1)]
+            count = (4, 3, 2, 3)[((distance-84-PAINT[z])//256) % 4]
+            layout = (t//32, front-y) if y >= 16 and front < 64 and 1 <= front-y <= 3 else count
+            row = rows[layout][z * 8 + (((PAINT[z] - phase) & 8) >> 1) + ((mid & 6) >> 1)]
             start = 256 - (mid & ~7)
             yield row.crop((start, 0, start + 256, 1)).tobytes()
 
@@ -204,7 +215,7 @@ def check(sock, stream):
     seen = set()
 
     def hill(t):
-        return round(11 * (math.cos(math.pi * min(t, 96) / 48) - 1))
+        return round(4 * (math.cos(math.pi * min(t, 96) / 48) - 1))
 
     def player_x(offset):
         return 108 - 2 * round(54 * offset / 40)
@@ -222,24 +233,12 @@ def check(sock, stream):
         if gate:
             image.paste(gates[gate], (72, 78))
         for sprite, left, bottom in scene_props(scene):
-            image.paste(props[sprite], (left, bottom-15))
-        if 6 <= t < 121 and not 65 <= t <= 78:
-            kind, age, left, bottom = furniture(t)
-            sprite = furnishings[kind][age]
-            image.paste(sprite, (left, bottom-31), sprite.point(lambda p: 255 if p else 0))
-        if 66 <= t < 78:
-            image.paste(roof, (0, 78))
+            item = props[sprite] if sprite < 32 else furnishings[sprite//16-2][sprite%16]
+            image.paste(item, (left, bottom+1-item.height))
         flag = memory(0x207, 1)[0]
         if flag != 255:
-            image.paste(starters[flag], (40, 86))
+            image.paste(starters[flag], (16, 137))
         smoke, spin = memory(0x1f2, 2)
-        head = memory(head_addr, 1)[0]
-        if head:
-            for col in (head, head+4):
-                for dy, line in enumerate((24, 60, 20, 40, 84, 42, 85, 170, 85, 170)):
-                    for j in range(8):
-                        if line & (128 >> j):
-                            image.putpixel(((col-160)*8+j, 161-dy), 1)
         actors = list(struct.iter_unpack("6B", memory(display_addr, 24)))
         simultaneous |= all(a[1] for a in actors[:3])
         traffic = sorted(actors[1::-1], key=lambda a: a[0], reverse=True)
@@ -298,9 +297,13 @@ def check(sock, stream):
                     image.paste(3, (x+dx, 184, x+dx+3, 190))
         seen.add(player)
         shifts.add(shift)
-        sky = Image.new("1", (256, 36+drop))
+        sky = Image.new("1", (256, 40+drop))
         sky.paste(sky_mask.crop((0, 0, 256, 16)))
         sky.paste(ImageChops.offset(sky_mask.crop((0, 20, 256, 36)), shift, 0), (0, 20+drop))
+        mid = (128+heading) & ~1
+        for radius in range(1, 5):
+            y = 35+drop+radius
+            sky.paste(1, (mid-radius, y, mid+radius, y+1))
         return image, sky
 
     widths = {}
@@ -314,7 +317,7 @@ def check(sock, stream):
         marks.add((player, first, second))
         expected = face.copy()
         for i in range(memory(0x1f6, 1)[0]):
-            expected.paste(2, (56+i*6, 10, 60+i*6, 15))
+            expected.paste(2, (56+i*3, 10, 58+i*3, 15))
         text(expected, 17, 20, f"{speed*2:03}", 2)
         text(expected, 81, 20, str(1+speed//24 if speed else 0), 1)
         text(expected, 129, 8, f"{lap:02}", 1)
@@ -357,6 +360,8 @@ def check(sock, stream):
             for column in range(32):
                 addr = base + 256*column + limit
                 assert vram[addr:addr+band.height] == data[column::32][::-1], (t, base, column)
+                if not base:
+                    assert vram[24576+addr:24576+addr+4] == bytes(4)
         if previous is not None and AUDIT:
             assert state()[0] == previous[0] + 1
             changed = sum(a != (b if low < previous[2] else 0)
@@ -385,9 +390,13 @@ def check(sock, stream):
                     widths[count] = len(asphalt)
         return state()[0], vram, limit
 
+    def hardware_palette():
+        colors = request(33)
+        return struct.pack("<QQ", colors["low"], colors["hi"])
+
     def boot():
         request(2)
-        for arrow in (UP, LEFT, RIGHT, DOWN):
+        for arrow in (UP, LEFT, RIGHT, DOWN, 0x20):
             key(arrow, False)
         key(0x70, True)
         key(0x71, True)
@@ -398,9 +407,38 @@ def check(sock, stream):
         key(0x70, False)
         key(0x71, False)
         request(6)
-        for _ in range(200):
+        progress = []
+        cursors = set()
+        splash = set()
+        run(2)
+        assert hardware_palette() == bytes(16)
+        for _ in range(300):
+            run(1)
+            if memory(page_addr, 1)[0]:
+                break
+            splash.add(hardware_palette())
+        assert len(splash) == 8 and hardware_palette() == memory(palette_addr, 16)
+        for _ in range(360):
             run(10)
+            count = memory(load_addr, 1)[0]
+            if 0 < count < 66 and (not progress or count > progress[-1]):
+                progress.append(count)
+                assert memory(page_addr, 1)[0] in (32, 33)
+                cursors.add(memory(cursor_addr, 2))
+                if count in (10, 33, 60):
+                    run(2)
+                    frame = screen()
+                    filled = memory(load_addr, 1)[0]*55//66
+                    for y in range(239, 243):
+                        for x in range(55):
+                            r, g, b, _ = frame.getpixel((193+x, y))
+                            assert (g > max(r, b) if x < filled else not (r or g or b)), (x, y, filled)
+                    if count == 33:
+                        frame.save(BUILD / "loading.png")
             if state()[0]:
+                assert len(progress) > 50 and count == 66, progress
+                assert len(cursors) > 50 and memory(load_addr+1, 1)[0] == 55
+                run(10)
                 return
         raise AssertionError(("boot timed out", state()))
 
@@ -408,9 +446,15 @@ def check(sock, stream):
         rom = (BUILD / "road.rom").read_bytes()
         assert memory(0x208100, len(rom)) == rom
         assert memory(0x9e000, 4096) == (BUILD / "PANEL.BIN").read_bytes()
-        for i in range(23):
+        for i, song in enumerate(("MENU0", "MENU1", "RACING0", "RACING1")):
+            data = (BUILD / f"{song}.BIN").read_bytes()
+            assert memory(0x19a000+i*65536, len(data)) == data, song
+        for i in range(22):
             data = (BUILD / f"EXT{chr(65+i)}.BIN").read_bytes()
             assert len(data) == 8192 and memory(0x98000+65536*i, 8192) == data, i
+        for i in range(16):
+            data = (BUILD / f"EDGE{chr(65+i)}.BIN").read_bytes()
+            assert memory(0x9a000+65536*i, len(data)) == data, i
         drivers = (BUILD / "DRIVERS.BIN").read_bytes()
         assert memory(0x68000, len(drivers)) == drivers
         for shift in (2, 4, 6):
@@ -425,23 +469,28 @@ def check(sock, stream):
             code = (BUILD / f"PATCH{bank}.BIN").read_bytes()
             assert memory(0x1a000 + bank * 65536, len(code)) == code, bank
 
+    listing = (BUILD / "road.lst").read_text()
+    load_addr = int(re.search(r"^([0-9A-F]{4}) .* loaded:", listing, re.M)[1], 16)
+    page_addr = int(re.search(r"^([0-9A-F]{4}) .* music_page:", listing, re.M)[1], 16)+1
+    cursor_addr = int(re.search(r"music_cursor:\s*\n([0-9A-F]{4}) ", listing)[1], 16)+1
+    palette_addr = int(re.search(r"^([0-9A-F]{4}) .* palette:", listing, re.M)[1], 16)
     boot()
     sprites = list(cars())
     fleet = art.models(vehicles(), hazards())
     props = list(scenery())
-    effects = list(blasts())
+    effects = list(art.blasts())
     gates = [None, race_gate(False), race_gate(True)]
     sky_mask = skyline()
-    roof = art.tunnel()
     starters = [art.marshal(i) for i in range(8)]
-    furnishings = [[art.roadside_model(k, a) for a in range(6)] for k in range(3)]
+    furnishings = [[art.roadside_model(k, a) for a in range(6)] for k in range(4)]
     debris = list(art.effects())
     rotation = spins()
-    listing = (BUILD / "road.lst").read_text()
     display_addr = int(re.search(r"displayed:\s*\n.*\n([0-9A-F]{4}) ", listing)[1], 16)
-    head_addr = int(re.search(r"^([0-9A-F]{4}) .* head_column:", listing, re.M)[1], 16)
     verify_banks()
     rows = {n: list(road_rows(n)) for n in (2, 3, 4)}
+    for q, n in enumerate((4, 3, 2, 3)):
+        for step in (1, 2, 3):
+            rows[q, step] = list(road_rows(n, q, step))
     pitches = []
     for z in range(64):
         # A continuing lane must have identical asphalt and dividers on
@@ -462,12 +511,12 @@ def check(sock, stream):
     assert state()[1] == 0
     run(2)
     initial = screen()
+    initial_palette = memory(palette_addr, 16)
     initial.save(BUILD / "road.png")
-    sky = initial.crop((0, 90, 40, 126)).convert("RGB")
+    sky = initial.crop((0, 86, 40, 122)).convert("RGB")
     palette = sky.getcolors()
     assert palette and len(palette) == 2, palette
-    blue, white = sorted(color for _, color in palette)
-    assert blue[2] > blue[1] > blue[0] and white == (224, 224, 192), (blue, white)
+    blue, white = sorted((color for _, color in palette), key=sum)
     assert sky == Image.composite(Image.new("RGB", sky.size, white),
                                   Image.new("RGB", sky.size, blue), sky_mask.crop((0, 0, 40, 36)))
     key(UP, True)
@@ -485,20 +534,23 @@ def check(sock, stream):
     for _ in range(70):
         verify()
     assert state()[1] == 112, state()
+    assert memory(page_addr, 1)[0] == 34
     run(1)
     if "--profile" in sys.argv:
         profile(request, control, state, screen)
         assert memory(0x201, 1)[0] == 2
         return
     def montage(name, images, columns):
-        result = Image.new("RGB", (256*columns, 256*((len(images)+columns-1)//columns)))
+        w, h = images[0].size
+        result = Image.new("RGB", (w*columns, h*((len(images)+columns-1)//columns)))
         for i, frame in enumerate(images):
-            result.paste(frame, (256*(i%columns), 256*(i//columns)))
+            result.paste(frame, (w*(i%columns), h*(i//columns)))
         result.resize((2*result.width, 2*result.height), Image.Resampling.NEAREST).save(BUILD / name)
 
     montage("grid.png", grid, 4)
     previous = verify()
-    lights = {}
+    assert initial_palette[2:6] == bytes((255, 255, 15, 15))
+    bends = {}
     ranks = set()
     signal = merge = False
     for _ in range(1750):
@@ -509,19 +561,22 @@ def check(sock, stream):
         signal |= race[17] != 0
         merge |= 0 < race[16] < 16
         t = memory(0x15a, 1)[0]
-        if race[6] not in lights and t in (20, 69, 89):
-            lights[race[6]] = screen()
+        if t in (16, 30, 48, 58, 78, 87, 110, 116) and t not in bends:
+            bends[t] = screen().crop((0, 100, 256, 190))
+        if int.from_bytes(race[8:10], "little") < 1004:
+            assert race[6] == 0
         if race[1] == 3:
             break
     assert race[1] == 3 and race[4] == 1 and 10 <= race[5] <= 13, race
     assert ranks == {1, 2, 3} and signal and merge
     assert sizes == set(range(7)) and visible_types == set(range(8)), (sizes, visible_types)
-    assert simultaneous and len(lights) == 4 and len(marks) > 100, (simultaneous, lights.keys(), len(marks))
+    assert simultaneous and len(marks) > 100, (simultaneous, len(marks))
     run(20)
     assert memory(0x213, 1)[0] == 1 and memory(0x1d6, 1)[0] == 3
-    assert request(31)["bytes"][0x14:0x16] == bytes((8, 10))
-    assert len({im.getpixel((16, 30)) for im in lights.values()}) == 4
-    montage("race.png", [grid[0], lights[0], lights[1], lights[3], lights[2], screen()], 3)
+    assert request(31)["bytes"][0x15] == 0
+    assert memory(page_addr, 1)[0] == 32
+    finish = screen()
+    montage("bends.png", list(bends.values()), 2)
     verify_banks()
     if AUDIT:
         print(f"{len(writes)} exact road deltas; {sum(writes)/len(writes):.1f} stores/frame, "
@@ -537,7 +592,26 @@ def check(sock, stream):
         key(DOWN, True)
         run(12)
         key(DOWN, False)
-        run(100)
+        assert memory(0x201, 1)[0] in (3, 4)
+        cursor = int.from_bytes(memory(cursor_addr, 2), "little")
+        key(0x20, True)
+        fade = set()
+        for _ in range(12):
+            run(1)
+            fade.add(hardware_palette())
+            assert memory(page_addr, 1)[0] == 0
+            assert request(31)["bytes"][0x14:0x16] == bytes((0, 8))
+        assert bytes(16) in fade and len(fade) >= 4
+        key(0x20, False)
+        for _ in range(100):
+            run(1)
+            if hardware_palette() != bytes(16):
+                assert state()[0] and not state()[3] and memory(0x201, 1)[0] == 0
+                break
+        run(12)
+        assert hardware_palette() == initial_palette
+        assert memory(page_addr, 1)[0] == 32
+        assert cursor < int.from_bytes(memory(cursor_addr, 2), "little") <= cursor+16*11
         assert state()[0] and memory(0x200, 7) == bytes((150, 0, 1, 1, 3, 255, 0))
         assert not memory(0x1e6, 1)[0] and not state()[3]
         verify_banks()
@@ -548,25 +622,28 @@ def check(sock, stream):
     crashes = {}
     damage = set()
     spin = set()
+    scroll = set()
     noise = False
-    for _ in range(580):
+    for _ in range(1800):
         verify()
         hits, impact = memory(0x1e6, 2)
         damage.add(hits)
         if impact:
+            scroll.add(request(27)["scrollVert"])
             spin.add(memory(0x1f3, 1)[0])
             noise |= request(31)["bytes"][0x14:0x16] == bytes((14, 10))
             blast = memory(0x1c0, 1)[0]
             if blast not in crashes and blast:
                 crashes[blast] = screen()
-        if hits == 3 and not impact:
+        if hits == 5 and not impact:
             break
-    assert damage == {0, 1, 2, 3} and noise and set(range(1, 6)) <= spin
-    assert len(crashes) == 4 and any(kind == 9 for kind, pose in flying)
+    assert damage == set(range(6)) and noise and set(range(1, 6)) <= spin, (damage, spin, noise)
+    assert {253, 1, 255} <= scroll and request(27)["scrollVert"] == 255, scroll
+    assert len(crashes) == 8 and any(kind == 9 for kind, pose in flying), (crashes.keys(), flying)
     assert {(10, i) for i in range(8, 12)} <= flying, flying
     assert state()[1] == 0 and memory(0x201, 1)[0] == 4
     run(12)
-    montage("crash.png", [*crashes.values(), screen()], 5)
+    montage("crash.png", [*crashes.values(), screen()], 3)
     retry()
     key(UP, True)
     run(1)
@@ -583,7 +660,14 @@ def check(sock, stream):
     assert state()[3] == 0
     key(UP, True)
     key(LEFT, True)
-    run(150)
+    bumps = []
+    for _ in range(150):
+        run(1)
+        position = request(27)["scrollVert"]
+        if position != 255:
+            assert memory(0x1e9, 1)[0]
+            bumps.append(position)
+    assert bumps == [254, 0, 254], bumps
     assert state()[4] == 40 and state()[1] == 48 and memory(0x1e9, 1)[0]
     assert memory(0x1f2, 1)[0]
     verify()
@@ -597,7 +681,51 @@ def check(sock, stream):
     assert state()[4] == -40, state()
     verify()
     verify_banks()
-    print("Three laps, passing, lighting, AY ports, three impacts, retry and parked traffic passed.")
+    boot()
+    key(UP, True)
+    run(300)
+    flight = []
+    for _ in range(540):
+        control(13 if state()[3] > 60000 else 0)
+        verify()
+        y, column, pose, kind = memory(display_addr+18, 4)
+        if column and kind == 11:
+            flight.append((y, column, pose))
+        elif flight:
+            break
+    assert {p for _, _, p in flight} == set(range(12, 20)), flight
+    assert max(y for y, _, _ in flight) > max(flight[0][0], flight[-1][0])+20
+    assert flight[0][1] < flight[-1][1]
+    boot()
+    key(UP, True)
+    run(1)
+    key(UP, False)
+    run(150)
+    inks = []
+    lights = []
+    for step in (0, 16, 32, 48):
+        run(8)
+        assert memory(0x206, 1)[0] == step
+        inks.append(hardware_palette())
+        lights.append(screen())
+        run(994)
+        assert hardware_palette() == inks[-1] and memory(0x206, 1)[0] == step
+        run(125)
+        assert hardware_palette() != inks[-1] and step < memory(0x206, 1)[0] < step+16
+        run(117)
+    run(8)
+    assert hardware_palette() == initial_palette == inks[0]
+    assert len({im.getpixel((16, 30)) for im in lights}) == 4
+    for ink in inks:
+        assert ink[2:6] == ink[10:14] and ink[2] == ink[3] and ink[4] == ink[5]
+    day, sunset, night, dawn = inks
+    assert dawn[2] >> 6 == 3 and max(dawn[2] & 7, dawn[2] >> 3 & 7) < 7
+    assert (sunset[2] & 7) > (sunset[2] >> 3 & 7)
+    assert (night[4] & 7) < (sunset[4] & 7) < (day[4] & 7)
+    assert all((night[2] >> shift & mask) < (day[2] >> shift & mask)
+               for shift, mask in ((0, 7), (3, 7), (6, 3)))
+    montage("race.png", [grid[0], *lights[1:], finish], 5)
+    print("Three laps, passing, lighting, AY ports, five impacts, retry and parked traffic passed.")
 
 
 with socket.socket() as reservation:
