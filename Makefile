@@ -61,15 +61,19 @@ road: $(ROAD_DIR)/road.fdd
 PATCHES := $(foreach n,0 1 2 3 4 5 6 7,$(ROAD_DIR)/PATCH$(n).BIN) $(ROAD_DIR)/DRIVERS.BIN $(ROAD_DIR)/PANEL.BIN \
            $(foreach n,0 1 2 3 4 5 6 7 8 9 10 11,$(ROAD_DIR)/HILL$(n).BIN) \
            $(foreach n,2 4 6,$(ROAD_DIR)/SHIFT$(n).BIN)
-$(ROAD_DIR)/scanlines.asm $(ROAD_DIR)/game_data.asm $(ROAD_DIR)/STORES.BIN $(PATCHES) &: src2/bake.py src/race.py src/skyline.png $(SHEETS) ref/Retro\ Vehicle\ Sprite\ Sheet.png ref/Retro\ Racing\ Vehicles\ Pixel\ Sprite\ Sheet.png ref/Pixel\ Roadwork\ Sprite\ Sheet.png $(ASM) | build
+GRAPHICS := $(foreach n,B C D E F G H I J K L M N O P Q R S T U V,$(ROAD_DIR)/EXT$(n).BIN) \
+            $(foreach n,A B C D E F G H I J K L M N O P,$(ROAD_DIR)/EDGE$(n).BIN)
+MEDIA := $(foreach n,SPLASH MENU0 MENU1 RACING0 RACING1,$(ROAD_DIR)/$(n).BIN)
+TABLES := $(foreach n,scanlines game_data colors skies music_data edges projection,$(ROAD_DIR)/$(n).asm)
+$(TABLES) $(ROAD_DIR)/STORES.BIN $(PATCHES) $(GRAPHICS) $(MEDIA) &: src2/bake.py src2/art.py src2/music.py src/race.py src/skyline.png $(SHEETS) ref/Retro\ Vehicle\ Sprite\ Sheet.png ref/Retro\ Racing\ Vehicles\ Pixel\ Sprite\ Sheet.png ref/Pixel\ Roadwork\ Sprite\ Sheet.png ref/Loading\ Screen\ 256_16_2.png ref/menu.ym ref/racing.ym $(ASM) | build
 	"$(PYTHON)" src2\bake.py $(if $(filter 1,$(AUDIT)),--audit)
 
-$(ROAD_DIR)/road.rom: src2/main.asm src2/game.asm $(ROAD_DIR)/game_data.asm $(ROAD_DIR)/scanlines.asm $(ROAD_DIR)/STORES.BIN $(GEL)/os/v6_fdd.asm $(GEL)/os/v6_fdc.asm $(ASM)
+$(ROAD_DIR)/road.rom $(ROAD_DIR)/EXTA.BIN &: src2/main.asm src2/game.asm src2/race.asm src2/overlay.asm src2/loading.asm src2/music.asm $(TABLES) $(ROAD_DIR)/STORES.BIN $(GEL)/os/v6_fdd.asm $(GEL)/os/v6_fdc.asm $(ASM)
 	"$(ASM)" src2\main.asm -D AUDIT=$(AUDIT) -I "$(ROAD_PATH)" -I "$(GEL)" -l -o $(ROAD_PATH)\road.rom
-	"$(PYTHON)" -c "from pathlib import Path; assert Path('$(ROAD_DIR)/road.rom').stat().st_size <= 0x7d00, 'Road code overlaps stack'"
+	"$(PYTHON)" src2\bake.py --split $(if $(filter 1,$(AUDIT)),--audit)
 
-$(ROAD_DIR)/road.fdd: $(ROAD_DIR)/road.rom $(PATCHES) $(FDD)
-	"$(FDD)" --boot $(ROAD_PATH)\road.rom $(foreach file,$(PATCHES),-i $(subst /,\,$(file))) -o $(ROAD_PATH)\road.fdd
+$(ROAD_DIR)/road.fdd: $(ROAD_DIR)/road.rom $(MEDIA) $(PATCHES) $(ROAD_DIR)/EXTA.BIN $(GRAPHICS) $(FDD)
+	"$(FDD)" --boot $(ROAD_PATH)\road.rom $(foreach file,$(MEDIA) $(PATCHES) $(ROAD_DIR)/EXTA.BIN $(GRAPHICS),-i $(subst /,\,$(file))) -o $(ROAD_PATH)\road.fdd
 
 road-test: road
 	"$(PYTHON)" src2\test.py

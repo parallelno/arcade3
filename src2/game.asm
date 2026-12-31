@@ -17,13 +17,27 @@ update_lanes:
             mov c, a
             lda front
             cmp c
-            rz
+            jz stationary_front
             jc advance_front
             xra a
             sta front
             cmp c
             rz
+            jmp advance_front
+stationary_front:
+            cpi 17
+            rc
+            cpi 64
+            rnc
 advance_front:
+            cpi 16
+            jc front_start
+            cpi 19
+            jnc slide_taper
+            mvi a, 19
+slide_taper:
+            sui 3
+front_start:
             mov e, a
             mov a, c
             sta front
@@ -44,6 +58,12 @@ new_layout:
             mov b, a
             add a
             add b
+            mov b, a
+            lda front
+            cpi 16
+            mov a, b
+            jc change_row
+            jmp taper_bank
 change_row:
             mov m, a
             dcr h
@@ -56,35 +76,200 @@ change_row:
 
 ; IRQ owns the world clock. The foreground snapshots elapsed time per pass.
 drive_clock:
-            lda damage
-            cpi 3
-            jc world_tick
+            lda race_state
+            cpi 2
+            jz racing
+            jnc race_done
+            ora a
+            jnz count_tick
+            mov a, b
+            ani 32
+            jz stopped
+            mvi a, 1
+            sta race_state
+count_tick:
+            lxi h, countdown
+            dcr m
+            jnz stopped
+            mvi a, 2
+            sta race_state
+            jmp stopped
+race_done:
             lda impact
             ora a
             jnz stopped
+            mvi a, 127
+            out 3
+            in 2
+            cma
+            mov b, a
+            mvi a, 255
+            out 3
             mov a, b
             ani 128
             jz stopped
-            xra a
-            sta damage
-            sta velocity
-            sta direction
-            sta turn_side
-            jmp world_tick
+            sta restart
 stopped:
             stc
             ret
-world_tick:
-            lhld odometer
-            mov a, l
-            adi 46
-            mov l, a
-            jnc world_ready
-            inr h
-world_ready:
-            shld odometer
+light_delay: .word 1004
+light_step: .byte 0
+racing:
+            ; 1004 ticks exceed 20 s at 50.08 Hz. Interpolate in 16 steps.
+            lhld light_delay
+            dcx h
+            mov a, h
+            ora l
+            jnz light_wait
+            lda light_step
+            inr a
+            ani 63
+            sta light_step
+            ani 15
+            lxi h, 1004
+            jz light_wait
+            lxi h, 16
+light_wait:
+            shld light_delay
+            lhld race_ticks
+            inx h
+            shld race_ticks
+            lxi h, subsecond
+            inr m
+            mov a, m
+            cpi 50
+            jc rivals
+            mvi m, 0
+            lxi h, seconds
+            mov a, m
+            cpi 99
+            jnc rivals
+            inr m
+rivals:
+            lda first_lap
+            cpi 4
+            jnc second_rival
+            lhld pace_one
+            mvi a, 84
+            call advance_car
+            jnc first_ready
+            push h
+            lxi h, first_lap
+            inr m
+            pop h
+second_rival:
+            lda first_lap
+            cpi 4
+            jc first_ready
+            lxi h, 65535
+first_ready:
+            shld pace_one
+            lda second_lap
+            cpi 4
+            jnc local_cars
+            lhld pace_two
+            mvi a, 96
+            call advance_car
+            jnc second_ready
+            push h
+            lxi h, second_lap
+            inr m
+            pop h
+            lda second_lap
+            cpi 4
+            jc second_ready
+            lxi h, 65535
+second_ready:
+            shld pace_two
+local_cars:
+            lhld slow_car
+            mvi a, 44
+            call advance_car
+            shld slow_car
+            lhld fast_car
+            mvi a, 62
+            call advance_car
+            shld fast_car
             ora a
             ret
+advance_car:
+            add l
+            mov l, a
+            rnc
+            inr h
+            rz
+            ora a
+            ret
+
+new_lap:
+            push h
+            lda seconds
+            lxi h, best
+            cmp m
+            jnc lap_recorded
+            mov m, a
+lap_recorded:
+            lda lap_no
+            cpi 3
+            jz finish_race
+            inr a
+            sta lap_no
+            xra a
+            sta seconds
+            sta subsecond
+            pop h
+            ret
+finish_race:
+            mvi a, 3
+            sta race_state
+            xra a
+            sta speed
+            sta direction
+            pop h
+            lxi h, 65535
+            ret
+
+; Integrate outward force rather than teleporting the camera on a bend.
+drift:      .byte 0
+centrifugal:
+            lda speed
+            cpi 64
+            rc
+            lda bend
+            mov b, a
+            ora a
+            jp positive_force
+            cma
+            inr a
+            jmp force
+positive_force:
+            mov a, b
+force:
+            mov c, a
+            lda speed
+            cpi 88
+            mov a, c
+            jc add_force
+            add a
+add_force:
+            lxi h, drift
+            add m
+            mov m, a
+            rnc
+            mov a, b
+            ora a
+            lda steer
+            jm outward_left
+            cpi 216
+            rz
+            dcr a
+            jmp steer_step
+outward_left:
+            cpi 40
+            rz
+            inr a
+            jmp steer_step
+
 speed_limit:
             lda offroad
             ora a
@@ -261,7 +446,6 @@ slot_depth: .byte 0
 
 ; Project directly from the freshly drawn tire-contact row. The low bit
 ; of previous[] is paint; the upper seven are the actual road center.
-fleet_pages: .byte 224,238,144,242
 traffic_positions:
             lda offset
             adi 40
@@ -287,130 +471,35 @@ verge_center:
             jm check_right_edge
 check_left_edge:
             lda lane_offsets + 55
+            ani 224
             cpi 192
             jz on_road
             mov a, b
             jmp verge
 check_right_edge:
             lda lane_offsets + 55
-            ora a
+            ani 224
             jnz on_road
             sub b
 verge:
             cpi 60
             jc on_road
+            lda offroad
+            ora a
+            rnz
+            lda shake_ticks
+            cpi 4
+            jnc grass_entry
+            mvi a, 4
+            sta shake_ticks
+grass_entry:
             mvi a, 1
             jmp ground_ready
 on_road:
             xra a
 ground_ready:
             sta offroad
-            lhld odometer
-            xchg
-            lhld shown_travel
-            mov a, l
-            sub e
-            mov a, h
-            sbb d
-            adi 4
-            sta pass_index
-            mov c, a
-            call vehicle
-            sta near_kind
-            mov a, c
-            ani 31
-            call project_actor
-            shld next_traffic
-            sta next_pose
-            lda phase
-            sui 32
-            cpi 32
-            jnc distant
-            mov c, a
-            lda hill_step
-            ani 32
-            rrc
-            rrc
-            rrc
-            rrc
-            rrc
-            mov b, a
-            inr a
-            sta hazard
-            dcr a
-            mvi a, 128
-            jz hazard_page
-            mvi a, 134
-hazard_page:
-            sta far_kind
-            mov a, c
-            call project_actor
-            jmp save_far
-distant:
-            xra a
-            sta hazard
-            sta hit_prop
-            lda pass_index
-            adi 32
-            mov c, a
-            call vehicle
-            sta far_kind
-            mov a, c
-            ani 28
-            rrc
-            rrc
-            adi 5
-            mov c, a
-            lda next_height
-            mov d, a
-            mov a, c
-            sub d
-            mvi c, 3
-            call place_actor
-save_far:
-            shld next_far
-            sta next_far_pose
             ret
-vehicle:
-            rlc
-            rlc
-            rlc
-            ani 3
-            mov e, a
-            ani 1
-            mov b, a
-            mvi d, 0
-            lxi h, fleet_pages
-            dad d
-            mov a, m
-            ret
-project_actor:
-            mov e, a
-            xra a
-            lxi h, next_height
-            sub m
-            mov l, a
-            mvi h, 0
-            .loop 5
-                dad h
-            .endloop
-            mvi d, 0
-            dad d
-            lxi d, approach
-            dad d
-            mov a, m
-            mov e, a
-            lda next_height
-            add e
-            mvi c, 4
-            cpi 18
-            jc size_ready
-            inr c
-            cpi 30
-            jc size_ready
-            inr c
-size_ready:
-            mov a, e
 place_actor:
             sta actor_row
             mov e, a
@@ -476,6 +565,8 @@ drawn_row:
 known_depth:
             lxi h, lane_half
             dad d
+            mov a, m
+            sta half_pitch
             mov a, b
             ora a
             mov b, m
@@ -485,27 +576,8 @@ known_depth:
 positive_lane:
             pop psw
             add b
-            mov b, a
-            mov a, c
-            sui 2
-            add a
-            add a
-            mov d, a
-            mov a, b
-            sub d
-            rrc
-            push b
-            call traffic_column
-            pop b
-            ora c
-            mov b, a
-            lda actor_row
-            mov c, a
-            mvi a, 129
-            sub c
-            mov l, a
-            mov a, b
             ret
+half_pitch: .byte 0
 actor_row:  .byte 0
 
 collision:
@@ -535,39 +607,14 @@ check_contact:
             lda impact
             ora a
             jnz animate
-            lda damage
-            cpi 3
-            jnc remove_hit
-            lda hazard
-            ora a
-            jz check_car
-            lda hit_prop
-            ora a
-            jnz check_car
-            lhld next_far
-            lda next_far_pose
-            call touches
-            jnc check_car
-            lda hazard
-            sta hit_prop
-            jmp hit
-check_car:
-            lda pass_index
-            ani 224
-            mov c, a
-            lda consumed
-            cmp c
-            jz remove_hit
-            lhld next_traffic
-            lda next_pose
-            call touches
-            jnc remove_hit
-            lda pass_index
-            ani 224
-            sta consumed
-            mvi a, 3
+            lda race_state
+            cpi 2
+            rnz
+            jmp contacts
 hit:
             sta impact
+            mvi a, 8
+            sta shake_ticks
             mov a, h
             sta hit_column
             lda ticks
@@ -575,9 +622,13 @@ hit:
             lda damage
             inr a
             sta damage
-            cpi 3
-            mvi a, 0
-            jz slow_hit
+            cpi 5
+            jnz penalty
+            mvi a, 4
+            sta race_state
+            xra a
+            jmp slow_hit
+penalty:
             lda impact
             cpi 1
             lda speed
@@ -601,7 +652,7 @@ animate:
             jc spinning
             xra a
             sta impact
-            jmp remove_hit
+            ret
 spinning:
             mov c, a
             call kick_dust
@@ -610,131 +661,19 @@ spinning:
             rrc
             ani 7
             cpi 5
-            jnc remove_hit
+            rnc
             inr a
             sta spin
             lda impact
             cpi 3
-            jnz remove_hit
+            rnz
             mov a, c
             cpi 16
-            jnc remove_hit
-            rrc
-            rrc
-            ani 3
-            inr a
-            sta blast
-            dcr a
-            rrc
-            rrc
-            rrc
-            ori 134
-            sta next_pose
-            mvi a, 151
-            sta near_kind
-            lda hit_column
-            mov h, a
-            lda next_ceiling
-            sui 22
-            cpi 94
-            jc plume
-            mvi a, 94
-plume:
-            mov l, a
-            shld next_traffic
-            jmp remove_prop
-remove_hit:
-            lda pass_index
-            ani 224
-            mov b, a
-            lda consumed
-            cmp b
-            jnz reset_car
-            xra a
-            sta next_traffic + 1
-            jmp remove_prop
-reset_car:
-            mvi a, 255
-            sta consumed
-remove_prop:
-            lda impact
-            cpi 1
-            jz fly_cone
-            lda hit_prop
-            ora a
-            rz
-            xra a
-            sta next_far + 1
-            ret
-fly_cone:
-            lda impact_tick
-            mov b, a
-            lda ticks
-            sub b
-            cpi 20
-            jc flying
-            xra a
-            sta next_far + 1
-            ret
-flying:
-            mov b, a
-            rrc
+            rnc
             rrc
             ani 7
-            mov c, a
-            lda hit_column
-            sub c
-            mov h, a
-            lda next_ceiling
-            sui 16
-            mov l, a
-            mov a, b
-            add a
-            adi 80
-            cmp l
-            jnc airborne
-            mov l, a
-airborne:
-            shld next_far
-            mvi a, 5
-            sta next_far_pose
-            mvi a, 128
-            sta far_kind
-            ret
-touches:
-            mov b, a
-            mov a, l
-            cpi 82
-            jnc miss
-            mov a, b
-            ani 31
-            cpi 6
-            mvi c, 12
-            jc contact_width
-            mvi c, 16
-contact_width:
-            mov a, b
-            ani 96
-            .loop 4
-                rrc
-            .endloop
-            mov b, a
-            mov a, h
-            add a
-            add a
-            add a
-            add b
-            add c
-            adi 24
-            mov b, a
-            lda hero_x
-            mov c, a
-            mov a, b
-            sub c
-            cpi 49
-            ret
-miss:
-            ora a
+            inr a
+            sta blast
             ret
 kick_dust:
             lda pass_tick
@@ -743,54 +682,6 @@ kick_dust:
             sta smoke
             ret
 
-effects_changed:
-            lda traffic
-            adi 22
-            mov b, a
-            lda next_far
-            cmp b
-            jnc check_spin
-            lda traffic_pose
-            mov b, a
-            lda next_pose
-            cmp b
-            jnz force_actors
-            lhld next_traffic
-            xchg
-            lhld traffic
-            mov a, h
-            cmp d
-            jnz force_actors
-            mov a, l
-            cmp e
-            jnz force_actors
-check_spin:
-            lda spin
-            mov b, a
-            lda shown_spin
-            ora b
-            jnz force_actors
-            lda hazard
-            mov b, a
-            lda shown_hazard
-            ora b
-            jnz force_actors
-            lda impact
-            ora a
-            jnz force_actors
-            lda shown_blast
-            ora a
-            jnz force_actors
-            lda last_kind
-            mov b, a
-            lda near_kind
-            cmp b
-            rz
-force_actors:
-            mvi a, 1
-            sta redraw_far
-            stc
-            ret
 draw_spin:
             lda next_player
             sta player
@@ -851,10 +742,6 @@ image_ptr:
             out 0x11
             ret
 dust_trail:
-            lda near_kind
-            sta last_kind
-            lda pass_index
-            sta shown_index
             lda hazard
             sta shown_hazard
             lda spin
@@ -863,6 +750,7 @@ dust_trail:
             ora a
             jz new_dust
             lda old_dust_x
+            sui 32
             mov h, a
             mvi l, 66
             mvi a, 6
@@ -894,6 +782,33 @@ dust_column:
             xra a
             sta map_two
             out 0x11
+            lda spin
+            ora a
+            jz damage_panel
+            lda old_dust_x
+            sui 32
+            mov h, a
+            mvi b, 2
+skid:
+            mvi l, 66
+            .loop 6
+                mov a, h
+                adi 32
+                mov h, a
+                mov a, m
+                ori 28
+                mov m, a
+                mov a, h
+                sui 32
+                mov h, a
+                mvi m, 28
+                inr l
+            .endloop
+            mov a, h
+            adi 4
+            mov h, a
+            dcr b
+            jnz skid
 damage_panel:
             lda shown_damage
             mov b, a
@@ -919,7 +834,7 @@ damage_panel:
                 inr l
             .endloop
             mov a, c
-            cpi 3
+            cpi 5
             jz message
             ora a
             rnz
@@ -952,4 +867,4 @@ banner_col:
             dcr b
             jnz banner_col
             ret
-damage_pixels: .byte 12,48,252,48,255,240,255,255
+damage_pixels: .byte 36,147,228,147,252,147,255,147,255,243,255,255
